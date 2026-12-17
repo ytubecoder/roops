@@ -186,10 +186,11 @@ def choose_work(
     now: datetime,
     max_keys: int,
 ) -> list[str]:
-    chosen: list[str] = []
+    # VECO uses a new key for every weekly job, so a new key is only useful for days. Never-traced
+    # keys go first, newest first; expired attempts follow, oldest attempt first.
+    fresh: list[tuple[str, str]] = []
+    retries: list[tuple[str, str]] = []
     for item in areas:
-        if len(chosen) >= max_keys:
-            break
         if not isinstance(item, dict):
             continue
         key = str(item.get("key") or "").strip()
@@ -200,8 +201,13 @@ def choose_work(
         entry = state.get(key) if isinstance(state.get(key), dict) else None
         if has_fresh_attempt(entry, version, now):
             continue
-        chosen.append(key)
-    return chosen
+        if entry and entry.get("tracedAt"):
+            retries.append((str(entry["tracedAt"]), key))
+        else:
+            fresh.append((str(item.get("firstSeenAt") or ""), key))
+    fresh.sort(key=lambda pair: pair[0], reverse=True)
+    retries.sort(key=lambda pair: pair[0])
+    return [key for _, key in fresh + retries][:max_keys]
 
 
 def update_provisional(

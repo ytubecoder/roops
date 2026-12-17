@@ -81,6 +81,25 @@ class RunBudgetTest(unittest.TestCase):
         self.assertEqual(sorted(json.loads(self.state.read_text())), ["key0", "key1"])
 
 
+class ChooseWorkTest(unittest.TestCase):
+    def test_new_keys_come_first_newest_first_then_the_oldest_retries(self):
+        now = datetime(2026, 12, 17, tzinfo=timezone.utc)
+        areas = [
+            {"key": "a-retry-recent", "firstSeenAt": "2026-09-01T00:00:00Z"},
+            {"key": "b-retry-old", "firstSeenAt": "2026-09-01T00:00:00Z"},
+            {"key": "c-new-old", "firstSeenAt": "2026-11-01T00:00:00Z"},
+            {"key": "d-new-latest", "firstSeenAt": "2026-12-16T06:33:00Z"},
+        ]
+        state = {
+            "a-retry-recent": {"tracedAt": "2026-11-10T00:00:00Z", "tracerVersion": "1", "confidence": "low"},
+            "b-retry-old": {"tracedAt": "2026-10-10T00:00:00Z", "tracerVersion": "1", "confidence": "low"},
+        }
+        self.assertEqual(
+            run_mod.choose_work(areas, set(), state, "1", now, 10),
+            ["d-new-latest", "c-new-old", "b-retry-old", "a-retry-recent"],
+        )
+
+
 class OsmBackoffTest(unittest.TestCase):
     def test_a_failed_refresh_is_not_retried_for_days(self):
         with tempfile.TemporaryDirectory() as cache:

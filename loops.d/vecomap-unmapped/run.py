@@ -22,9 +22,15 @@ ATTEMPT_MAX_DAYS = 30
 PROVISIONAL_AGE_DAYS = 30
 OSM_MAX_DAYS = 60
 MAX_KEYS_CAP = 25
-# The runner caps a precheck at 300 s (INTERFACES); a trace takes 6-15 s on firstparty, so stop
-# starting new keys once this much wall-clock has gone. Untouched keys are picked up next firing.
+# The runner kills a precheck at 300 s (INTERFACES). Both limits count from the start of run(), so
+# a slow checkout, map-data refresh or API call leaves less time for tracing. No new key starts
+# after TIME_BUDGET_S, and a running trace is stopped at TRACE_DEADLINE_S, which leaves time to push.
+# Untouched keys are picked up next firing.
 TIME_BUDGET_S = 200
+TRACE_DEADLINE_S = 255
+# The full Overpass download often needs longer than the 90 s it gets here. After a failure keep
+# the old files for this long; refresh by hand with `area_tracer fetch-osm` when they get too old.
+OSM_RETRY_DAYS = 7
 OSM_BBOX = "10.05,123.65,10.60,124.10"
 OSM_FILES = (
     "cebu_named_ways.json",
@@ -285,6 +291,13 @@ def refresh_osm(tracer_py: str, tracer_dir: str, cache: str, now: datetime) -> s
         days = OSM_MAX_DAYS + 1
     if days <= OSM_MAX_DAYS:
         return f"osm cache age {days:.1f}d (fresh)"
+    marker = os.path.join(cache, "osm-refresh-failed-at")
+    try:
+        failed_at = parse_iso(open(marker, encoding="utf-8").read())
+    except OSError:
+        failed_at = None
+    if failed_at is not None and age_days(failed_at, now) < OSM_RETRY_DAYS:
+        return f"osm cache age {days:.1f}d (last refresh failed {now_iso(failed_at)}; retry after {OSM_RETRY_DAYS}d)"
     tmp = os.path.join(cache, "osm-refresh-tmp")
     shutil.rmtree(tmp, ignore_errors=True)
     try:
@@ -308,11 +321,15 @@ def refresh_osm(tracer_py: str, tracer_dir: str, cache: str, now: datetime) -> s
         )
         src_named = os.path.join(tmp, "cebu_named_ways.json")
         if rc != 0 or not os.path.isfile(src_named):
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write(now_iso(now))
             return f"osm refresh failed (kept old files): {(err or '').strip()[:200] or rc}"
         for name in OSM_FILES:
             src = os.path.join(tmp, name)
             if os.path.isfile(src):
                 os.replace(src, os.path.join(cache, name))
+        if os.path.isfile(marker):
+            os.remove(marker)
         return "osm cache refreshed"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -379,6 +396,7 @@ def trace_key(
     key: str,
     png: str,
     trace_dir: str,
+    timeout_s: int = 120,
 ) -> dict[str, Any]:
     env = os.environ.copy()
     env["AREA_TRACER_OCR"] = "rapidocr"
@@ -405,7 +423,7 @@ def trace_key(
         "--out",
         trace_dir,
     ]
-    rc, out, err = run_cmd(argv, cwd=tracer_dir, env=env, timeout=120)
+    rc, out, err = run_cmd(argv, cwd=tracer_dir, env=env, timeout=timeout_s)
     report_path = os.path.join(trace_dir, f"{key}.report.json")
     report: dict[str, Any] = {}
     if os.path.isfile(report_path):
@@ -604,6 +622,7 @@ def emit(
 
 
 def run() -> int:
+    started = time.monotonic()
     loops_root = os.environ.get("LOOPS_ROOT") or ""
     out_dir = os.environ.get("OUT_DIR") or ""
     if not loops_root or not out_dir:
@@ -680,7 +699,6 @@ def run() -> int:
     )
 
     per_key: list[dict[str, Any]] = []
-    started = time.monotonic()
     for key in work:
         if time.monotonic() - started > TIME_BUDGET_S:
             print(f"time budget reached after {len(per_key)} key(s); the rest wait for the next firing")
@@ -699,10 +717,14 @@ def run() -> int:
             }
             per_key.append(row)
             record_attempt(state, row, version, now_s, None)
+            save_state(state_path, state)
             continue
-        row = trace_key(tracer_py, tracer_dir, cache, key, png, trace_dir)
+        left = max(10, int(TRACE_DEADLINE_S - (time.monotonic() - started)))
+        row = trace_key(tracer_py, tracer_dir, cache, key, png, trace_dir, min(120, left))
         per_key.append(row)
         record_attempt(state, row, version, now_s, None)
+        # Saved per key: a killed run must not trace the same keys again next time.
+        save_state(state_path, state)
 
     confident_rows = [
         r

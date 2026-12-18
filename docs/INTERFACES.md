@@ -1209,8 +1209,8 @@ be added to the render path.
   provenance), event-less loops last in name order. The attribute is always emitted (`""` = no
   events). The select's client-side re-sort reorders the same rows with a FLIP transform
   animation (inline JS, no fetches; `prefers-reduced-motion` disables it). The recent-events
-  strip is visually compacted (tight paddings, no per-row hairlines) — still the same 15-row
-  `load_loop_events` content contract.
+  strip is visually compacted (tight paddings, no per-row hairlines) — still a 15-row
+  content contract (since 2026-12-18 `load_recent_activity`: lifecycle events + latest runs).
 - **Top strip:** fleet counts by status, `needs_attention` count, spend today / 7d, last regen time.
 - **Stale detection:** a loop overdue by > 1.5 × its `expected_interval_s` (§5.1) is flagged
   `stale` and counts toward `needs_attention`. `manual` loops are exempt.
@@ -1318,11 +1318,21 @@ be added to the render path.
   `event IN ('created','imported')` in SQL before any `LIMIT`, so the founding event is never
   lost behind later `paused`/`resumed`/etc. rows): `<event> from <source> by <actor>, <date>`
   when that event's `detail` JSON carries a `source_skill`, else `<event> by <actor>, <date>`;
-  no such event ⇒ no line rendered. A fleet-wide `<section id="recent-events">` lists the last
-  15 `loop_events` rows (newest first, `load_loop_events(conn, limit=15)`); zero events still
-  renders the section, with a literal "no lifecycle events yet" line rather than omitting it.
-  Both `load_loop_events` and the per-loop provenance lookup degrade to `[]`/`None` (not a
-  crash) against a pre-Amendment-2 sqlite whose `loop_events` table doesn't exist yet.
+  no such event ⇒ no line rendered. A fleet-wide `<section id="recent-events">` (heading
+  "Recent activity") lists the last 15 activity rows, newest first
+  (`load_recent_activity(conn, limit=15)`); zero rows still renders the section, with a literal
+  "no activity yet" line rather than omitting it. **Amended 2026-12-18 (B-34):** the strip was
+  lifecycle-only, so a loop that ran twice a day showed only its weeks-old `installed` row and
+  read as dead. It now merges `loop_events` rows with **each loop's latest `runs` row** — one
+  run row per loop, never one per run (a 15-minute loop would fill the strip alone). A run row's
+  Event cell is `first run` when it is the loop's only run on record, else `run`; lifecycle rows
+  keep their event name. Run rows show the trigger in the By column (`launchd` renders as
+  `schedule` — the value is stored as `launchd` on systemd hosts too) and
+  `<status> — <headline>` in Detail (status = `effective_status` for a `completed` run, else
+  `runner_status`; headline cut at 90 chars). `load_loop_events`, the run lookup and the
+  per-loop provenance lookup all degrade to `[]`/`None` (not a crash) against a sqlite that
+  lacks the table. The garden's default row order (B-19, `data-latest-event`) is unchanged: it
+  still keys on lifecycle events only.
 - **Report pages (Amendment 2; amended 2026-08-02):** report links + dated history live in
   each loop's accordion expansion body (report block). Links prefer
   `../reports/<name>/latest.html` (md link kept secondary); a page whose envelope

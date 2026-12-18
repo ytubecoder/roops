@@ -82,6 +82,9 @@ Priority: high | Status: for-review
 ### B-33: GTM wider-web and Reddit evidence with source-family coverage
 Priority: high | Status: for-review
 
+### B-34: Garden activity strip shows each loop's latest run, with first runs and installs labelled
+Priority: medium | Status: for-review
+
 ## Backlog
 
 ### B-03: Ads loops phase 1 — RESCOPE: only the GC "run all five" button is left

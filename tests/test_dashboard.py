@@ -1902,7 +1902,7 @@ class TagsProvenanceEventsTests(unittest.TestCase):
         root = self._root_with_loop("l1")
         html = self._generate(root)
         self.assertIn('id="recent-events"', html)
-        self.assertIn("no lifecycle events yet", html)
+        self.assertIn("no activity yet", html)
 
     def test_survives_pre_amendment_2_sqlite_missing_loop_events_table(self):
         # Fix round 1: a state/loops.sqlite created before this branch has no loop_events
@@ -1916,8 +1916,48 @@ class TagsProvenanceEventsTests(unittest.TestCase):
         conn.close()
         html = self._generate(root)
         self.assertIn('id="recent-events"', html)
-        self.assertIn("no lifecycle events yet", html)
+        self.assertIn("no activity yet", html)
         self.assertNotIn('class="provenance', html)
+
+    def _strip(self, html):
+        start = html.index('id="recent-events"')
+        return html[start : html.index("</section>", start)]
+
+    def _add_run(self, run_id, loop_name, started_at, **kw):
+        conn = sqlite3.connect(self.fx.db_path)
+        try:
+            self.fx.add_run(conn, run_id, loop_name, started_at, **kw)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_strip_shows_latest_run_above_older_install(self):
+        # 2026-12-18: an install 25 days back must not read as the loop's last activity.
+        root = self._root_with_loop("l1")
+        self._insert_event(root, "l1", "installed", "svc", ts=iso(NOW - timedelta(days=25)))
+        self._add_run("r1", "l1", iso(NOW - timedelta(days=2)), headline="older")
+        self._add_run("r2", "l1", iso(NOW - timedelta(hours=11)), headline="newest headline")
+        strip = self._strip(self._generate(root))
+        self.assertIn("Recent activity", strip)
+        self.assertIn("<td>run</td>", strip)
+        self.assertNotIn("first run", strip)
+        self.assertIn("newest headline", strip)
+        self.assertNotIn("older", strip)  # one row per loop: its latest run only
+        self.assertEqual(strip.count("<tr>") - 1, 2)  # header + run + install
+        self.assertLess(strip.index("<td>run</td>"), strip.index("<td>installed</td>"))
+
+    def test_strip_labels_a_loops_only_run_first_run(self):
+        root = self._root_with_loop("l1")
+        self._add_run("r1", "l1", iso(NOW - timedelta(hours=1)))
+        strip = self._strip(self._generate(root))
+        self.assertIn("<td>first run</td>", strip)
+
+    def test_strip_run_headline_html_escaped(self):
+        root = self._root_with_loop("l1")
+        self._add_run("r1", "l1", iso(NOW - timedelta(hours=1)), headline="<script>x</script>")
+        strip = self._strip(self._generate(root))
+        self.assertNotIn("<script>x", strip)
+        self.assertIn("&lt;script&gt;", strip)
 
     def test_recent_events_strip_limited_to_15_fleet_wide(self):
         root = self._root_with_loop("l1")

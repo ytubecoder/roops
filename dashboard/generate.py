@@ -651,6 +651,50 @@ def load_loop_events(conn, limit=15):
     return [dict(r) for r in rows]
 
 
+def load_recent_activity(conn, limit=15):
+    """Fleet-wide recent ACTIVITY for the `<section id="recent-events">` strip (§10 amendment
+    2026-12-18): lifecycle events (§3 `loop_events`) merged with each loop's LATEST run, newest
+    first, capped at `limit` rows. One run row per loop, never one per run -- a 15-minute loop
+    would otherwise fill the strip by itself. A run row's `event` is `first run` when it is the
+    loop's only run on record, else `run`; lifecycle rows keep their event name (`installed`,
+    `paused`, ...), so an install is never mistaken for a run. Rows share one shape:
+    ts / loop_name / event / actor / detail / is_run. Missing tables degrade to no rows."""
+    rows = [dict(ev, is_run=False) for ev in load_loop_events(conn, limit=limit)]
+    if conn is None:
+        return rows
+    try:
+        # SQLite fills the bare columns from the row that holds MAX(started_at).
+        runs = conn.execute(
+            "SELECT loop_name, MAX(started_at) AS started_at, COUNT(*) AS n, trigger, "
+            "runner_status, effective_status, headline FROM runs GROUP BY loop_name "
+            "ORDER BY started_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        runs = []
+    for r in runs:
+        status = r["runner_status"] or ""
+        if status == "completed" and r["effective_status"]:
+            status = r["effective_status"]
+        headline = " ".join((r["headline"] or "").split())
+        if len(headline) > 90:
+            headline = headline[:89] + "…"
+        trigger = r["trigger"] or ""
+        rows.append(
+            {
+                "ts": r["started_at"],
+                "loop_name": r["loop_name"],
+                "event": "first run" if r["n"] == 1 else "run",
+                # The scheduler trigger is stored as `launchd` on every host (systemd too).
+                "actor": "schedule" if trigger == "launchd" else trigger,
+                "detail": " — ".join(x for x in (status, headline) if x),
+                "is_run": True,
+            }
+        )
+    rows.sort(key=lambda x: x["ts"] or "", reverse=True)
+    return rows[:limit]
+
+
 def _loop_provenance(conn, loop_name):
     """Most recent created/imported event for a loop (Amendment 2). The `event IN (...)`
     filter runs in SQL before the LIMIT so the founding event is never lost behind a run of
@@ -1486,15 +1530,19 @@ def _render_provenance(prov):
 
 
 def _render_events_strip(events, now):
-    """Fleet-wide `<section id="recent-events">` — last N loop_events rows, newest first.
-    Zero events still renders the section with an explicit empty-state line."""
+    """Fleet-wide `<section id="recent-events">` — the last N activity rows from
+    load_recent_activity (lifecycle events + each loop's latest run), newest first.
+    Zero rows still renders the section with an explicit empty-state line."""
     if not events:
-        body = '<p class="muted">no lifecycle events yet</p>'
+        body = '<p class="muted">no activity yet</p>'
     else:
         rows = []
         for ev in events:
-            source = _event_source_skill(ev.get("detail"))
-            detail_text = e(source) if source else ""
+            if ev.get("is_run"):
+                detail_text = e(ev.get("detail") or "")
+            else:
+                source = _event_source_skill(ev.get("detail"))
+                detail_text = e(source) if source else ""
             rows.append(
                 "<tr>"
                 f"<td>{e(format_relative(ev['ts'], now))} "
@@ -1507,12 +1555,10 @@ def _render_events_strip(events, now):
             )
         body = (
             '<table class="events-table"><thead><tr><th>When</th><th>Loop</th>'
-            "<th>Event</th><th>Actor</th><th>Detail</th></tr></thead>"
+            "<th>Event</th><th>By</th><th>Detail</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table>"
         )
-    return (
-        f'<section id="recent-events"><h3>Recent lifecycle events</h3>{body}</section>'
-    )
+    return f'<section id="recent-events"><h3>Recent activity</h3>{body}</section>'
 
 
 def _light_html(color, marker=None, extra_badges=()):
@@ -2450,7 +2496,7 @@ def generate(
         since_7d = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
         spend_today = _fleet_spend(conn, since_today)
         spend_7d_fleet = _fleet_spend(conn, since_7d)
-        events = load_loop_events(conn, limit=15)
+        events = load_recent_activity(conn, limit=15)
 
         html = _render_page(
             loops,

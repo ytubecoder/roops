@@ -15,4 +15,9 @@
 
 ## 3. Verify
 - [x] 3.1 Full hermetic suite
-- [ ] 3.2 Supervised run of each loop on firstparty; compare with the last engine-written report
+- [x] 3.2 Supervised runs on firstparty 2026-12-20 (hello-loop, kagi-ban, tailnet-zones,
+      gc-health-watch): zero tokens, findings identical to the last engine-written contract
+- [x] 3.3 vecomap-unmapped replayed over 57 real past summaries: findings, status, reason and
+      metrics identical to the engine's contract every time
+- [ ] 3.4 First scheduled failure write-up of drip-scheduler / dapodcast-mamori and the first
+      scheduled vecomap-unmapped run (19:40 Manila) are covered by tests only; confirm in the garden

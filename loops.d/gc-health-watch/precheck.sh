@@ -161,7 +161,7 @@ FAMILIES = [
      "Re-login is human-only: run x-ads-tools/ot-chrome-start.sh on the ot-twitter Chrome. "
      "Never launch raw Chrome on the ot-twitter profile; that destroys the cookie jar."),
     (lambda i: i == "opentwins:twitter:locked", "X account is locked",
-     "Unlock is human-only: email verification in a real browser."),
+     "Unlocking needs email verification in a real browser."),
     (lambda i: i == "opentwins:twitter:launch-cycle-stalled", "X agent Chrome launch cycle stalled",
      "The daemon is attached to a stale window it does not own, so every write fails "
      "silently. Usually a deleted ~/.opentwins/locks/chrome-ot-twitter.pid. Repair: "
@@ -202,7 +202,10 @@ for f in findings:
     if severity not in sc.SEVERITIES:
         severity = "warn"
     title, action = describe(f["id"])
-    out.append(sc.finding(f["id"], title, severity, f"{f.get('detail') or ''} {action}".strip()))
+    detail = str(f.get("detail") or "").strip()
+    if detail and detail[-1] not in ".!?":
+        detail += "."
+    out.append(sc.finding(f["id"], title, severity, f"{detail} {action}".strip()))
     (alerts if severity == "alert" else warns).append(title)
 
 counts = [(len(alerts), "alert"), (len(warns), "warning")]

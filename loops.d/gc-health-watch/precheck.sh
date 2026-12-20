@@ -207,9 +207,20 @@ for f in findings:
 
 counts = [(len(alerts), "alert"), (len(warns), "warning")]
 tally = " and ".join(f"{n} {word}{'s' if n != 1 else ''}" for n, word in counts if n)
-lead = (alerts or warns)[0]
-more = len(out) - 1
-headline = lead + (f"; {more} more condition{'s' if more != 1 else ''}" if more else "")
+# Headline: the agent/Postiz/probe conditions by name (alerts first), then the
+# routine rows as counts, so the worst single condition leads.
+ranked = sorted(out, key=lambda item: item["severity"] != "alert")
+named = [item["title"] for item in ranked if not item["finding_id"].startswith("gc:")]
+in_error = sum(item["finding_id"].endswith(":error") for item in out if item["finding_id"].startswith("gc:"))
+overdue = sum(item["finding_id"].endswith(":overdue") for item in out if item["finding_id"].startswith("gc:"))
+parts = named[:2]
+if len(named) > 2:
+    parts.append(f"{len(named) - 2} more")
+if in_error:
+    parts.append(f"{in_error} routine{'s' if in_error != 1 else ''} in error")
+if overdue:
+    parts.append(f"{overdue} routine{'s' if overdue != 1 else ''} overdue")
+headline = "; ".join(parts)
 report = [f"Growth Console stack: {tally}. This loop alerts and never acts."]
 for label, severity in (("Alerts", "alert"), ("Warnings", "warn")):
     rows = [item for item in out if item["severity"] == severity]

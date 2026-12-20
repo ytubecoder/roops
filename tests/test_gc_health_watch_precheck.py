@@ -284,7 +284,10 @@ class GcHealthWatchPrecheckTests(unittest.TestCase):
         )
         self.assertIn("3 alerts and 1 warning", contract["report_markdown"])
         self.assertIn("never acts", contract["report_markdown"])
-        self.assertIn("3 more conditions", contract["headline"])
+        self.assertEqual(
+            contract["headline"],
+            "X agent is logged out; Postiz x is disabled; 1 routine in error; 1 routine overdue",
+        )
 
     def test_transport_failure_is_written_up_as_an_input_gap(self):
         with tempfile.TemporaryDirectory() as root:

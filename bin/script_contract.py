@@ -26,7 +26,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from redact import redact  # noqa: E402
+from redact import redact
 
 FILENAME = "contract.script.json"
 STATUSES = ("ok", "warn", "alert")
@@ -88,7 +88,7 @@ def build(
     if metrics is None:
         metrics = {}
     if not isinstance(metrics, dict):
-        raise ValueError("metrics must be a dict")
+        raise TypeError("metrics must be a dict")
     return {
         "schema_version": 1,
         "run_id": run_id,
@@ -239,7 +239,7 @@ def main(argv=None):
             args.out_dir,
         )
         return 0
-    except (OSError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         print(f"script_contract: {exc}", file=sys.stderr)
         return 1
 

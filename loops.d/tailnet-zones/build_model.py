@@ -17,9 +17,15 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 import pathlib
 import re
 import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.join(os.environ.get("LOOPS_ROOT") or HERE, "bin"),
+                os.path.join(HERE, "..", "..", "bin")]
+import script_contract as sc  # noqa: E402
 
 IP_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
@@ -392,6 +398,56 @@ def main():
             print(f"{sev} {fid} | {title} | {detail}")
     else:
         print("findings: none — clean sync")
+
+    # The whole report is known here, so this script writes the contract and the
+    # runner skips the engine (INTERFACES §4.1 step 4a). prompt.md is the
+    # fallback for a run with no contract file and states these same rules.
+    ids = [fid for _sev, fid, _title, _detail in findings]
+    gaps = sum(fid.startswith(("policy:unmapped-", "policy:unannotated-", "policy:unclassified-"))
+               for fid in ids)
+    if "policy:fetch-failed" in ids:
+        reason, lead = "fetch_failed", "live policy fetch failed; generated from snapshot"
+    elif "records:snapshot-stale" in ids:
+        reason, lead = "records_stale", "in sync from live policy; repo snapshot is stale"
+    elif "source:snapshot-fallback" in ids:
+        reason, lead = "snapshot_fallback", "generated from snapshot (no read credential)"
+    elif gaps:
+        reason, lead = "mapping_gaps", "in sync from live policy"
+    elif added or removed or changed:
+        reason, lead = "policy_changed", "in sync from live policy"
+    else:
+        reason, lead = "clean_sync", f"in sync from {args.source} policy"
+    if first_run:
+        change_note = "first run, baseline set"
+    elif added or removed:
+        change_note = f"policy changed: {len(added)} added, {len(removed)} removed"
+    elif changed:
+        change_note = "policy changed (no rule lines moved)"
+    else:
+        change_note = "policy unchanged"
+    headline = "; ".join(
+        [lead, change_note] + ([f"{gaps} mapping gap{'s' if gaps != 1 else ''}"] if gaps else [])
+    )
+    report = [f"Source: {source_note}. {change_note[0].upper()}{change_note[1:]}."]
+    report += [f"  + {line}" for line in added[:8]]
+    report += [f"  - {line}" for line in removed[:8]]
+    if findings:
+        report.append("Needs attention:")
+        report += [f"- {title}: {detail}" for _sev, _fid, title, detail in findings]
+    else:
+        report.append("Nothing needs attention.")
+    report.append("The full zone diagram is on the report page.")
+    contract_findings = [
+        sc.finding(fid, title, sev.lower(), detail) for sev, fid, title, detail in findings
+    ]
+    sc.write(
+        status=sc.status_from_findings(contract_findings),
+        status_reason=reason,
+        headline=headline,
+        report_markdown="\n".join(report),
+        metrics=dict(counts),
+        findings=contract_findings,
+    )
 
 
 if __name__ == "__main__":

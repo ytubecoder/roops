@@ -711,16 +711,28 @@ fi
 WATCHDOG_PROBE_FAILED=0
 ESCALATE_TO_ENGINE=1
 
+# Step 4a (B-35): script-authored contract. A precheck that already knows the
+# whole answer writes the contract itself; wherever the engine would have run
+# (and on a watchdog's exit 0) the runner promotes that file instead of
+# invoking the engine. A failed type=agent precheck never reaches this.
+SCRIPT_CONTRACT="$OUT_DIR/contract.script.json"
+SCRIPT_AUTHORED=0
+if [ "$PRECHECK_RAN" = "1" ] && [ -s "$SCRIPT_CONTRACT" ]; then
+  SCRIPT_AUTHORED=1
+fi
+
 if [ "$CONF_TYPE" = "watchdog" ]; then
   ESCALATE_TO_ENGINE=0
   if [ "$PRECHECK_EXIT" = "0" ]; then
     "$PY" "$ROOT/bin/db.py" heartbeat --root "$ROOT" --loop "$NAME" --run-id "$RUN_ID" --ok 1 >/dev/null
-    headline="probe ok"
-    if [ "$PRECHECK_OUTPUT_EMPTY" != "1" ]; then
-      first_line="$(printf '%s\n' "$PRECHECK_OUTPUT" | head -n1)"
-      [ -n "$first_line" ] && headline="$first_line"
+    if [ "$SCRIPT_AUTHORED" != "1" ]; then
+      headline="probe ok"
+      if [ "$PRECHECK_OUTPUT_EMPTY" != "1" ]; then
+        first_line="$(printf '%s\n' "$PRECHECK_OUTPUT" | head -n1)"
+        [ -n "$first_line" ] && headline="$first_line"
+      fi
+      finalize_and_finish completed ok ok - watchdog_silent_green "$headline" - - 0 -
     fi
-    finalize_and_finish completed ok ok - watchdog_silent_green "$headline" - - 0 -
   else
     "$PY" "$ROOT/bin/db.py" heartbeat --root "$ROOT" --loop "$NAME" --run-id "$RUN_ID" --ok 0 >/dev/null
     WATCHDOG_PROBE_FAILED=1
@@ -732,7 +744,7 @@ else
     if [ "$PRECHECK_EXIT" != "0" ]; then
       finalize_and_finish precheck-failed alert alert - precheck_failed "precheck exited non-zero" - - "$PRECHECK_EXIT" "precheck.sh failed (exit ${PRECHECK_EXIT}, timed_out=${PRECHECK_TIMED_OUT})"
     fi
-    if [ "$PRECHECK_OUTPUT_EMPTY" = "1" ]; then
+    if [ "$PRECHECK_OUTPUT_EMPTY" = "1" ] && [ "$SCRIPT_AUTHORED" != "1" ]; then
       finalize_and_finish skipped-precheck ok ok - skipped_precheck_empty "precheck produced no output" - - 0 - 1
     fi
   fi
@@ -742,6 +754,22 @@ fi
 # ---------------------------------------------------------------------------
 # Step 5: prompt assembly + engine invocation (§4.1.5, §6.2, §4.6)
 # ---------------------------------------------------------------------------
+
+CONTRACT_TMP="$OUT_DIR/contract.json.tmp"
+CONTRACT_FINAL="$OUT_DIR/contract.json"
+CONTRACT_FILE_FOR_METRICS="/dev/null"
+ATTEMPTS="-"
+FINAL_ENGINE_EXIT=""
+ENGINE_RUNNER_STATUS=""
+ENGINE_ERROR_DETAIL="-"
+
+if [ "$SCRIPT_AUTHORED" = "1" ]; then
+  # No engine: stage the script's contract (every string redacted, §4.4) for
+  # the same step-6 validation an engine emission gets.
+  "$PY" "$ROOT/bin/script_contract.py" adopt --in "$SCRIPT_CONTRACT" --out "$CONTRACT_TMP" \
+    2>/dev/null || cp "$SCRIPT_CONTRACT" "$CONTRACT_TMP"
+  ENGINE_RUNNER_STATUS="completed"
+else
 
 PROMPT_FILE="$OUT_DIR/prompt.composed.md"
 if [ -f "$PROMPT_MD" ]; then
@@ -858,9 +886,6 @@ done
 # Classification of the engine outcome -> runner_status (§4.2/§4.3/§6.4)
 # ---------------------------------------------------------------------------
 
-ENGINE_RUNNER_STATUS=""
-ENGINE_ERROR_DETAIL="-"
-
 if [ "$ENGINE_TIMED_OUT" = "1" ]; then
   ENGINE_RUNNER_STATUS="engine-timeout"
   ENGINE_ERROR_DETAIL="engine exceeded timeout_s=${CONF_TIMEOUT_S}s (attempt ${ATTEMPTS})"
@@ -877,9 +902,7 @@ if [ "$STOPPED_FOR_BUDGET" = "1" ] && [ "$ENGINE_RUNNER_STATUS" != "completed" ]
   ENGINE_ERROR_DETAIL="retry budget (timeout_s=${CONF_TIMEOUT_S}) exhausted after ${ATTEMPTS} attempt(s); ${ENGINE_ERROR_DETAIL}"
 fi
 
-CONTRACT_TMP="$OUT_DIR/contract.json.tmp"
-CONTRACT_FINAL="$OUT_DIR/contract.json"
-CONTRACT_FILE_FOR_METRICS="/dev/null"
+fi  # end: engine path (skipped for a script-authored contract)
 
 sticky_loop_status() {
   # If this is a watchdog escalation whose probe failed, loop_status /

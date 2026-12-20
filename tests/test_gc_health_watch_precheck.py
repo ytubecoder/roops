@@ -22,6 +22,8 @@ BIN_FILES = (
     "loopconf.py",
     "requirements.py",
     "schedule.py",
+    "script_contract.py",
+    "redact.py",
 )
 
 GREEN_PAYLOAD = {
@@ -215,6 +217,86 @@ class GcHealthWatchPrecheckTests(unittest.TestCase):
             self.assertIn("## schedules", proc.stdout)
             self.assertIn("## opentwins", proc.stdout)
             self.assertIn("## postiz", proc.stdout)
+
+    def _contract(self, out_dir):
+        with open(os.path.join(out_dir, "contract.script.json")) as f:
+            return json.load(f)
+
+    def test_silent_green_writes_no_contract(self):
+        with tempfile.TemporaryDirectory() as root:
+            _copy_bin(root)
+            _write_probe(root, GREEN_PAYLOAD)
+            _proc, out_dir = _run_precheck(root)
+            self.assertFalse(os.path.exists(os.path.join(out_dir, "contract.script.json")))
+
+    def test_findings_are_written_up_without_the_engine(self):
+        """B-35: the precheck writes the alarm itself (INTERFACES §4.1 step 4a)."""
+        payload = json.loads(json.dumps(GREEN_PAYLOAD))
+        payload["findings"] = [
+            {"id": "gc:linkedin-notifications:overdue", "severity": "warn",
+             "detail": "linkedin notifications: last ok 2026-09-03 06:19, expected every 20 min"},
+            {"id": "opentwins:twitter:logged-out", "severity": "alert",
+             "detail": "X agent logged out since 2026-08-31 07:18 UTC"},
+            {"id": "gc:reddit-inbox:error", "severity": "alert",
+             "detail": "reddit inbox: logged_out (last ok 2026-11-24 05:23)"},
+            {"id": "postiz:x:disabled", "severity": "alert", "detail": "x integration disabled"},
+        ]
+        payload["sections"]["schedules"]["rows"] += [
+            {"name": "linkedin notifications", "status": "overdue",
+             "last_ok": "2026-09-03 06:19", "schedule": "every 20 min"},
+            {"name": "reddit inbox", "status": "error", "last_ok": "2026-11-24 05:23"},
+        ]
+        payload["sections"]["opentwins"]["session"] = {
+            "state": "logged_out", "since": "2026-08-31 07:18", "as_of": "2026-09-05 01:07",
+            "consecutive": 9,
+        }
+        payload["sections"]["opentwins"]["launches"] = [
+            {"day": "2026-09-05", "runs": 2, "launched": 2, "quit": 2, "deferred": 0, "cdp_errors": 0},
+            {"day": "2026-09-04", "runs": 23, "launched": 23, "quit": 23, "deferred": 0, "cdp_errors": 0},
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            _copy_bin(root)
+            _write_probe(root, payload)
+            proc, out_dir = _run_precheck(root)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            contract = self._contract(out_dir)
+        self.assertEqual(contract["run_id"], "test-run")
+        self.assertEqual(contract["status"], "alert")
+        by_id = {f["finding_id"]: f for f in contract["findings"]}
+        self.assertEqual(sorted(by_id), sorted(f["id"] for f in payload["findings"]))
+        logged_out = by_id["opentwins:twitter:logged-out"]
+        self.assertEqual(logged_out["severity"], "alert")
+        self.assertEqual(logged_out["title"], "X agent is logged out")
+        self.assertIn("logged out since 2026-08-31 07:18 UTC", logged_out["detail"])
+        self.assertIn("ot-chrome-start.sh", logged_out["detail"])
+        self.assertIn("destroys the cookie jar", logged_out["detail"])
+        self.assertEqual(by_id["gc:linkedin-notifications:overdue"]["title"],
+                         "Linkedin notifications is overdue")
+        self.assertEqual(by_id["gc:linkedin-notifications:overdue"]["severity"], "warn")
+        self.assertIn("same-day human chore", by_id["gc:reddit-inbox:error"]["detail"])
+        self.assertIn("Postiz UI", by_id["postiz:x:disabled"]["detail"])
+        self.assertEqual(
+            json.loads(contract["metrics"]),
+            {"findings.alert": 3, "findings.warn": 1, "schedules.error_rows": 1,
+             "schedules.overdue_rows": 1, "opentwins.session": 1,
+             "opentwins.launched_latest_day": 2, "postiz.error_posts": 0,
+             "postiz.missed_posts": 0},
+        )
+        self.assertIn("3 alerts and 1 warning", contract["report_markdown"])
+        self.assertIn("never acts", contract["report_markdown"])
+        self.assertIn("3 more conditions", contract["headline"])
+
+    def test_transport_failure_is_written_up_as_an_input_gap(self):
+        with tempfile.TemporaryDirectory() as root:
+            _copy_bin(root)
+            _write_probe(root, GREEN_PAYLOAD)
+            fake = _fake_ssh(root)
+            proc, out_dir = _run_precheck(root, {"LOOPS_PROBE_HOST": "x", "LOOPS_SSH": fake})
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            contract = self._contract(out_dir)
+        self.assertEqual([f["finding_id"] for f in contract["findings"]], ["probe:transport-failed"])
+        self.assertEqual(contract["status"], "warn")
+        self.assertIn("not evidence of health", contract["report_markdown"])
 
     def test_section_error_is_rendered_not_hidden(self):
         payload = json.loads(json.dumps(GREEN_PAYLOAD))

@@ -14,6 +14,8 @@ BIN_FILES = (
     "loopconf.py",
     "requirements.py",
     "schedule.py",
+    "script_contract.py",
+    "redact.py",
 )
 
 

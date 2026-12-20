@@ -337,6 +337,24 @@ Default `--from loops.d`; `--trigger manual`.
      containing a failure → escalate: proceed to step 5 with the precheck output injected, so the
      agent produces a diagnosis. The **probe failure result is sticky**: even if the diagnosis run
      fails, the stored `loop_status` stays `alert` (§4.3 precedence).
+   - **4a. Script-authored contract (B-35, amendment 2026-12-20).** A precheck that already knows
+     the whole answer may write the tier-1 contract itself to `$OUT_DIR/contract.script.json`
+     (always through `bin/script_contract.py`: `import script_contract as sc; sc.write(...)`, or
+     the `write` CLI from bash). When that file exists and is non-empty, the runner **skips step 5
+     entirely** — no prompt, no engine, no tokens — and feeds the file to step 6 as if the engine
+     had emitted it: every string is redacted (§4.4; `metrics` value by value, so it still parses),
+     then the same schema + `run_id` validation, findings upsert, suppression, promotion and
+     step 6.5 apply. An invalid file is `contract-violation` / `alert`, exactly as for an engine.
+     It applies wherever the engine would have run, plus a watchdog's exit 0:
+     `type=agent` exit 0 (empty stdout no longer means `skipped-precheck` when the file exists);
+     `type=watchdog` exit 0 (heartbeat `ok=1`, the contract is promoted instead of silent-green);
+     `type=watchdog` non-zero (heartbeat `ok=0`, probe-failure stickiness as before, the script's
+     own write-up replaces the diagnosis run). A `type=agent` precheck that exits non-zero is
+     still `precheck-failed` and the file is ignored. Such a run stores `attempts`, `tokens_*`
+     and `usage_raw` as NULL (the engine was not invoked) with a non-NULL `contract_path`.
+     `RUN_ID` is exported to every precheck; with no `RUN_ID` (a precheck started by hand) the
+     writer writes nothing. No file → the run proceeds to step 5 unchanged, so `prompt.md` stays
+     the fallback and must keep stating the same ids and status rules as the script.
 5. **Prompt assembly + engine invocation** (`type=agent`, or watchdog escalation): compose
    `PROMPT_FILE` per §6.2 — `prompt.md`, then the runner-generated `PRIOR FINDINGS` block (from
    `db.py prior-findings`, omitted when empty), then `PRECHECK OUTPUT` when present. Exec

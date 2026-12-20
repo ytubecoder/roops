@@ -1,5 +1,9 @@
 # drip-scheduler — prompt
 
+> **Fallback only.** `precheck.sh` writes the whole contract itself (INTERFACES §4.1 step 4a),
+> so the engine is not invoked on a normal run. This prompt is used only when a run has no
+> `contract.script.json`; keep its ids and status rules in step with the script.
+
 The precheck has already run the drip tick. Sending, reconciling and any
 automatic switch-off are DONE and settled above your input. You are writing up a
 problem so the operator can act in one read. The PRECHECK OUTPUT block is your

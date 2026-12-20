@@ -18,6 +18,11 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.join(os.environ.get("LOOPS_ROOT") or HERE, "bin"),
+                os.path.join(HERE, "..", "..", "bin")]
+import script_contract as sc  # noqa: E402
+
 ATTEMPT_MAX_DAYS = 30
 PROVISIONAL_AGE_DAYS = 30
 OSM_MAX_DAYS = 60
@@ -627,6 +632,109 @@ def emit(
         print(git_log)
 
 
+def plural(count: int, word: str) -> str:
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
+
+
+def build_contract(summary: dict[str, Any]) -> dict[str, Any]:
+    """The whole report, from the summary alone (no engine). The ids, severities
+    and status rules are the ones prompt.md gives the fallback engine."""
+    confident = summary.get("confident") or []
+    low = summary.get("low") or []
+    failed = summary.get("failed") or []
+    superseded = summary.get("superseded") or []
+    aging = summary.get("aging") or []
+    branch = summary.get("pushed_branch")
+    pushed = bool(summary.get("pushed"))
+    dry_run = bool(summary.get("dry_run"))
+    rows = {row.get("key"): row for row in summary.get("per_key") or []}
+    traced = int(summary.get("traced") or 0)
+
+    if dry_run:
+        where = f"committed on {branch}, not pushed (dry-run)"
+    elif pushed:
+        where = f"estimate pushed on {branch}"
+    else:
+        where = f"estimate committed on {branch or 'no branch'} but not pushed"
+
+    findings = []
+    for key in confident:
+        conf = (rows.get(key) or {}).get("confidence") or "unknown"
+        findings.append(sc.finding(
+            f"unmapped:{key}", f"estimate for {key}", "info", f"{where}, confidence {conf}"))
+    for key in low:
+        findings.append(sc.finding(
+            f"tracer-low:{key}", f"low-confidence trace for {key}", "info",
+            f"trace by hand or check the image at https://tinyurl.com/{key}"))
+    for key in failed:
+        row = rows.get(key) or {}
+        message = " ".join(str(row.get("message") or "no message").split())[:200]
+        findings.append(sc.finding(
+            f"tracer-failed:{key}", f"trace failed for {key}", "warn",
+            f"{row.get('status') or 'failed'}: {message}"))
+    for key in superseded:
+        findings.append(sc.finding(
+            f"candidate-superseded:{key}", f"candidate superseded for {key}", "info",
+            f"the KML now has a placemark named {key}; delete data/candidates/{key}.* "
+            "in vecomap (this loop does not delete)"))
+    for key in aging:
+        findings.append(sc.finding(
+            f"provisional-aging:{key}", f"{key} still an estimate after {PROVISIONAL_AGE_DAYS} days",
+            "warn", f"{key} has been provisional for more than {PROVISIONAL_AGE_DAYS} days "
+            "of this loop's tracking; trace it by hand or accept the estimate"))
+
+    parts = []
+    if confident:
+        verb = "pushed" if pushed else "committed"
+        parts.append(f"{verb} {branch} with {plural(len(confident), 'estimate')}")
+    if failed:
+        parts.append(plural(len(failed), "tracer failure"))
+    if low:
+        parts.append(f"{len(low)} low-confidence")
+    if superseded:
+        parts.append(f"{len(superseded)} superseded")
+    if aging:
+        parts.append(plural(len(aging), "aging provisional"))
+    headline = "; ".join(parts) if parts else "nothing new to trace"
+
+    def keys(items: list[str]) -> str:
+        return ", ".join(items) if items else "none"
+
+    todo = []
+    if confident and pushed:
+        todo.append("review the PR for the branch and merge")
+    if low:
+        todo.append("trace the low-confidence keys by hand")
+    if failed:
+        todo.append("check the failed keys' images")
+    if superseded:
+        todo.append("delete the superseded candidate files by hand")
+    report = "\n".join([
+        f"Traced {plural(traced, 'key')}; {where if confident else 'no estimate to push'}"
+        f"{' (' + keys(confident) + ')' if confident else ''}.",
+        f"Low confidence: {keys(low)}. Failed: {keys(failed)}.",
+        f"Superseded candidates: {keys(superseded)}.",
+        f"Aging provisionals ({len(aging)}): {keys(aging)}.",
+        f"Owner: {'; '.join(todo) if todo else 'nothing to do'}.",
+    ])
+    return {
+        "status": "warn" if (failed or aging) else "ok",
+        "status_reason": branch or "no_branch",
+        "headline": headline,
+        "report_markdown": report,
+        "metrics": {
+            "traced": traced,
+            "confident": len(confident),
+            "pushed": 1 if pushed else 0,
+            "low": len(low),
+            "failed": len(failed),
+            "aging": len(aging),
+            "superseded": len(superseded),
+        },
+        "findings": findings,
+    }
+
+
 def run() -> int:
     started = time.monotonic()
     loops_root = os.environ.get("LOOPS_ROOT") or ""
@@ -813,9 +921,13 @@ def run() -> int:
                 fh.write("\n")
 
     emit(summary, git_log, fatal)
-    # type=agent: the engine always runs and reports what happened with the findings' own
-    # severities; a non-zero exit is reserved for a genuine fatal (API, checkout, state).
-    return 1 if fatal else 0
+    # A non-zero exit is reserved for a genuine fatal (API, checkout, state). Otherwise this
+    # script writes the contract itself and the runner skips the engine (INTERFACES §4.1
+    # step 4a); prompt.md stays as the fallback for a run that has no contract file.
+    if fatal:
+        return 1
+    sc.write(**build_contract(summary))
+    return 0
 
 
 def main() -> int:

@@ -381,6 +381,13 @@ property, not a separate system:
 - **Per-loop `model=`.** Leave it blank for the engine default, or pin something cheaper/faster
   for a loop whose job is genuinely simple interpretation (see `examples/hello-loop/SPEC.md` §11
   for the reasoning behind picking — or not picking — a specific model tier).
+- **When the script knows the whole answer, skip the engine.** If the prompt would only tell the
+  model to copy the precheck's ids, counts and severities into the contract, the precheck writes
+  the contract itself: `import script_contract as sc; sc.write(status=..., findings=[...])`
+  (python) or `bin/script_contract.py write --finding 'id|severity|title|detail' ...` (bash).
+  The runner then promotes that file with no engine call and no tokens (INTERFACES §4.1 step 4a).
+  Keep `prompt.md` in step with the script: it is the fallback for a run with no contract file.
+  Keep the engine for judgment (diagnosis, relevance, drafting); do not script that.
 - **Spend is visible, not just controlled.** Every run's token usage (nullable — codex has no cost
   field, only tokens; claude has both) lands in sqlite and surfaces as 7-day spend on the
   dashboard, per loop. If a loop is expensive, that shows up somewhere you'll actually see it.

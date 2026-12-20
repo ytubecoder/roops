@@ -24,11 +24,20 @@ if ! "$LOOPS_ROOT/bin/probe" gc-health-read --out "$INPUTS/gc-health.json" 2>"$I
   echo "stack as healthy on the strength of a failed probe."
   echo
   sed -n '1,20p' "$INPUTS/gc-health.err" 2>/dev/null || true
+  python3 "$LOOPS_ROOT/bin/script_contract.py" write \
+    --status-reason probe_transport_failed \
+    --headline "Growth Console health not read: the probe host (llm) is unreachable" \
+    --report "The gc-health-read probe could not reach the probe host (llm), so nothing was read this run. This is an input gap, not evidence of health: schedules, OpenTwins and Postiz are all dark until the probe channel is back." \
+    --metrics-json '{"findings.alert": 0, "findings.warn": 1}' \
+    --finding "probe:transport-failed|warn|Probe host unreachable|$(sed -n '1,3p' "$INPUTS/gc-health.err" 2>/dev/null | tr '\n|' '  ' | cut -c1-300)" || true
   exit 1
 fi
 
 python3 - "$INPUTS/gc-health.json" <<'PY'
-import json, sys
+import json, os, sys
+
+sys.path.insert(0, os.path.join(os.environ["LOOPS_ROOT"], "bin"))
+import script_contract as sc
 
 with open(sys.argv[1]) as fh:
     d = json.load(fh)
@@ -47,6 +56,7 @@ def section_error(block):
 
 sch = sections.get("schedules") if isinstance(sections.get("schedules"), dict) else {}
 rows = sch.get("rows") or []
+rows_all = rows
 excluded = sch.get("excluded") or []
 print(f"## schedules ({len(rows)} rows examined · {len(excluded)} excluded by policy)")
 err = section_error(sch)
@@ -134,5 +144,104 @@ for f in findings:
     detail = f.get("detail") or ""
     print(f"[{sev}] {fid} — {detail}")
 
-raise SystemExit(1 if findings else 0)
+findings = [f for f in findings if isinstance(f, dict) and f.get("id")]
+if not findings:
+    raise SystemExit(0)
+
+# The alarm is decided above, so this script also writes it up and the runner
+# skips the engine (INTERFACES §4.1 step 4a). One entry per finding family:
+# (id test, title, what the human does). prompt.md is the fallback for a run
+# with no contract file and states these same rules. This loop never acts.
+FAMILIES = [
+    (lambda i: i.startswith("gc:") and i.endswith(":error"), "{name} is in error",
+     "Restarting the scraper or fixing the selector is a same-day human chore."),
+    (lambda i: i.startswith("gc:") and i.endswith(":overdue"), "{name} is overdue",
+     "The routine has not succeeded on its expected schedule; check why it stopped."),
+    (lambda i: i == "opentwins:twitter:logged-out", "X agent is logged out",
+     "Re-login is human-only: run x-ads-tools/ot-chrome-start.sh on the ot-twitter Chrome. "
+     "Never launch raw Chrome on the ot-twitter profile; that destroys the cookie jar."),
+    (lambda i: i == "opentwins:twitter:locked", "X account is locked",
+     "Unlock is human-only: email verification in a real browser."),
+    (lambda i: i == "opentwins:twitter:launch-cycle-stalled", "X agent Chrome launch cycle stalled",
+     "The daemon is attached to a stale window it does not own, so every write fails "
+     "silently. Usually a deleted ~/.opentwins/locks/chrome-ot-twitter.pid. Repair: "
+     "OT_OWNER=<owner> x-ads-tools/ot-chrome-start.sh --finish."),
+    (lambda i: i == "opentwins:twitter:cdp-errors", "X agent browser errors piled up",
+     "Navigate or evaluate calls failed on the judged day. This is not a logout."),
+    (lambda i: i == "opentwins:twitter:writes-failing", "X agent writes are failing",
+     "No task finished and several failed; often the launch-cycle stall."),
+    (lambda i: i == "opentwins:twitter:paste-failures", "X agent paste failures",
+     "A known per-surface bug (typedLen:0); informational unless it spreads."),
+    (lambda i: i.startswith("postiz:") and i.endswith(":disabled"), "Postiz {name} is disabled",
+     "Reconnect is human-only, in the Postiz UI."),
+    (lambda i: i.startswith("postiz:") and i.endswith(":post-error"), "Postiz {name} has posts in error",
+     "Open the listed posts in Postiz and republish or delete them."),
+    (lambda i: i.startswith("postiz:") and i.endswith(":post-missed"), "Postiz {name} missed its publish time",
+     "Queued posts are past due; check the Postiz worker."),
+    (lambda i: i.startswith("probe:") and i.endswith("-read-failed"), "{name} could not be read",
+     "That channel is dark this run. It is an input gap, not evidence of health."),
+]
+
+
+def describe(fid):
+    parts = fid.split(":")
+    name = parts[1] if len(parts) > 1 else fid
+    if fid.startswith("probe:"):
+        name = name.replace("-read-failed", "")
+    name = name.replace("-", " ")
+    for test, title, action in FAMILIES:
+        if test(fid):
+            title = title.format(name=name)
+            return title[0].upper() + title[1:], action
+    return fid, "Unrecognised condition; read the detail."
+
+
+out, alerts, warns = [], [], []
+for f in findings:
+    severity = str(f.get("severity") or "").lower()
+    if severity not in sc.SEVERITIES:
+        severity = "warn"
+    title, action = describe(f["id"])
+    out.append(sc.finding(f["id"], title, severity, f"{f.get('detail') or ''} {action}".strip()))
+    (alerts if severity == "alert" else warns).append(title)
+
+counts = [(len(alerts), "alert"), (len(warns), "warning")]
+tally = " and ".join(f"{n} {word}{'s' if n != 1 else ''}" for n, word in counts if n)
+lead = (alerts or warns)[0]
+more = len(out) - 1
+headline = lead + (f"; {more} more condition{'s' if more != 1 else ''}" if more else "")
+report = [f"Growth Console stack: {tally}. This loop alerts and never acts."]
+for label, severity in (("Alerts", "alert"), ("Warnings", "warn")):
+    rows = [item for item in out if item["severity"] == severity]
+    if rows:
+        report.append("")
+        report.append(f"**{label}**")
+        report += [f"- {item['title']} — {item['detail']}" for item in rows]
+
+ses = ot.get("session") if isinstance(ot.get("session"), dict) else {}
+launch_days = sorted(
+    (day for day in ot.get("launches") or [] if isinstance(day, dict)),
+    key=lambda day: str(day.get("day") or ""),
+)
+posts = pz.get("posts") if isinstance(pz.get("posts"), dict) else {}
+sc.write(
+    status=sc.status_from_findings(out),
+    status_reason="conditions_present",
+    headline=headline,
+    report_markdown="\n".join(report),
+    metrics={
+        "findings.alert": len(alerts),
+        "findings.warn": len(warns),
+        "schedules.error_rows": sum(
+            1 for row in rows_all if isinstance(row, dict) and row.get("status") == "error"),
+        "schedules.overdue_rows": sum(
+            1 for row in rows_all if isinstance(row, dict) and row.get("status") == "overdue"),
+        "opentwins.session": 1 if ses.get("state") in ("logged_out", "locked") else 0,
+        "opentwins.launched_latest_day": int((launch_days[-1].get("launched") if launch_days else 0) or 0),
+        "postiz.error_posts": len(posts.get("error") or []),
+        "postiz.missed_posts": len(posts.get("missed") or []),
+    },
+    findings=out,
+)
+raise SystemExit(1)
 PY

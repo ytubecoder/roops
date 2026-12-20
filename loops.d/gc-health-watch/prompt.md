@@ -1,5 +1,9 @@
 # gc-health-watch — prompt
 
+> **Fallback only.** `precheck.sh` writes the whole contract itself (INTERFACES §4.1 step 4a),
+> so the engine is not invoked on a normal run. This prompt is used only when a run has no
+> `contract.script.json`; keep its ids and status rules in step with the script.
+
 `precheck.sh` has already decided whether there is a problem. It reads the
 Growth Console stack through the `gc-health-read` probe and exits non-zero
 only when a real condition is present. **You are not being asked to judge
@@ -61,6 +65,9 @@ precheck. One finding per integration, never per post.
 **`postiz:<integration>:post-missed`** — one or more QUEUE posts for that
 integration are past due (publishDate older than 30 minutes). Same shape as
 post-error. An empty queue is **not** a finding.
+
+**`probe:transport-failed`** — the probe host could not be reached at all, so
+no section was read. Severity `warn`. Say every channel is dark this run.
 
 **`probe:<section>-read-failed`** — an input gap for `schedules`,
 `opentwins`, or `postiz`. Say the channel is dark. Never report that section

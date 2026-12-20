@@ -237,6 +237,172 @@ EOF
 }
 
 # ===========================================================================
+# script-authored contract (B-35, §4.1 step 4a): no engine, same promotion
+# ===========================================================================
+
+# script_precheck <loop_dir> <exit_code> <write-args...> — a precheck that
+# writes a contract through bin/script_contract.py and exits <exit_code>.
+script_precheck() {
+  local dir="$1" code="$2"; shift 2
+  {
+    echo '#!/usr/bin/env bash'
+    echo 'echo "digest line one"'
+    printf 'python3 "$LOOPS_ROOT/bin/script_contract.py" write'
+    printf ' %q' "$@"
+    printf '\n'
+    echo "exit $code"
+  } > "$dir/precheck.sh"
+  chmod +x "$dir/precheck.sh"
+}
+
+test_script_contract_agent() {
+  reset_fake_env
+  local root; root="$(new_hermetic_root)"
+  local dir; dir="$(make_loop "$root" loopsc agent)"
+  script_precheck "$dir" 0 --status-reason scripted --headline "2 things found" \
+    --report "# scripted report" --metrics-json '{"n": 2}' \
+    --finding 'a:one|warn|first thing|detail one' --finding 'b:two|info|second thing|detail two'
+  run_runner "$root" loopsc
+  assert_eq "script-agent: exit code" "0" "$RUNNER_EXIT"
+  assert_eq "script-agent: runner_status" "completed" "$(last_run_field "$root" loopsc runner_status)"
+  assert_eq "script-agent: loop_status from the contract" "warn" "$(last_run_field "$root" loopsc loop_status)"
+  assert_eq "script-agent: effective_status from findings" "warn" "$(last_run_field "$root" loopsc effective_status)"
+  assert_eq "script-agent: headline" "2 things found" "$(last_run_field "$root" loopsc headline)"
+  assert_eq "script-agent: status_reason" "scripted" "$(last_run_field "$root" loopsc status_reason)"
+  assert_eq "script-agent: attempts NULL (engine not invoked)" "" "$(last_run_field "$root" loopsc attempts)"
+  assert_eq "script-agent: no tokens" "" "$(last_run_field "$root" loopsc tokens_total)"
+  local run_id; run_id="$(last_run_field "$root" loopsc run_id)"
+  assert_file_missing "script-agent: no engine invoked" "$root/state/runs/$run_id/engine.log"
+  assert_file_missing "script-agent: no prompt composed" "$root/state/runs/$run_id/prompt.composed.md"
+  assert_file_exists "script-agent: contract.json audit copy" "$root/state/runs/$run_id/contract.json"
+  assert_file_exists "script-agent: latest.json promoted" "$root/reports/loopsc/latest.json"
+  assert_eq "script-agent: findings recorded" "a:one|b:two" \
+    "$(db_exec "$root" "SELECT group_concat(finding_id, '|') FROM (SELECT finding_id FROM findings WHERE loop_name='loopsc' ORDER BY finding_id)")"
+  assert_eq "script-agent: metric recorded" "2.0" \
+    "$(db_exec "$root" "SELECT num FROM metrics WHERE loop_name='loopsc' AND key='n'")"
+  assert_contains "script-agent: report promoted" "$(cat "$root/reports/loopsc/latest.md")" "# scripted report"
+  rm -rf "$root"
+}
+
+test_script_contract_empty_stdout_still_promotes() {
+  reset_fake_env
+  local root; root="$(new_hermetic_root)"
+  local dir; dir="$(make_loop "$root" loopsce agent)"
+  make_precheck "$dir" <<'EOF'
+#!/usr/bin/env bash
+python3 "$LOOPS_ROOT/bin/script_contract.py" write --status-reason quiet --headline "nothing to do" --report "quiet run"
+EOF
+  run_runner "$root" loopsce
+  assert_eq "script-empty-stdout: runner_status" "completed" "$(last_run_field "$root" loopsce runner_status)"
+  assert_eq "script-empty-stdout: effective_status" "ok" "$(last_run_field "$root" loopsce effective_status)"
+  assert_eq "script-empty-stdout: headline" "nothing to do" "$(last_run_field "$root" loopsce headline)"
+  rm -rf "$root"
+}
+
+test_script_contract_ignored_when_agent_precheck_fails() {
+  reset_fake_env
+  local root; root="$(new_hermetic_root)"
+  local dir; dir="$(make_loop "$root" loopscf agent)"
+  script_precheck "$dir" 3 --status-reason scripted --headline "should not promote" --report "x"
+  run_runner "$root" loopscf
+  assert_eq "script-agent-fail: runner_status" "precheck-failed" "$(last_run_field "$root" loopscf runner_status)"
+  assert_eq "script-agent-fail: effective_status" "alert" "$(last_run_field "$root" loopscf effective_status)"
+  assert_file_missing "script-agent-fail: nothing promoted" "$root/reports/loopscf/latest.json"
+  rm -rf "$root"
+}
+
+test_script_contract_watchdog_exit0() {
+  reset_fake_env
+  local root; root="$(new_hermetic_root)"
+  local dir; dir="$(make_loop "$root" loopscw watchdog)"
+  script_precheck "$dir" 0 --status-reason scripted --headline "1 thing found" --report "r" \
+    --finding 'a:one|warn|first thing|detail one'
+  run_runner "$root" loopscw
+  assert_eq "script-watchdog-ok: runner_status" "completed" "$(last_run_field "$root" loopscw runner_status)"
+  assert_eq "script-watchdog-ok: effective_status from findings" "warn" "$(last_run_field "$root" loopscw effective_status)"
+  assert_eq "script-watchdog-ok: headline from the contract" "1 thing found" "$(last_run_field "$root" loopscw headline)"
+  assert_eq "script-watchdog-ok: heartbeat ok=1" "1" "$(db_exec "$root" "SELECT ok FROM heartbeats WHERE loop_name='loopscw'")"
+  local run_id; run_id="$(last_run_field "$root" loopscw run_id)"
+  assert_file_missing "script-watchdog-ok: no engine invoked" "$root/state/runs/$run_id/engine.log"
+  rm -rf "$root"
+}
+
+test_script_contract_watchdog_probe_failed_is_sticky() {
+  reset_fake_env
+  local root; root="$(new_hermetic_root)"
+  local dir; dir="$(make_loop "$root" loopscx watchdog)"
+  script_precheck "$dir" 1 --status-reason backup_failed --headline "backup failed" --report "r" \
+    --finding 'backup-failed:production|warn|backup failed|api unreachable'
+  run_runner "$root" loopscx
+  assert_eq "script-watchdog-fail: runner_status" "completed" "$(last_run_field "$root" loopscx runner_status)"
+  assert_eq "script-watchdog-fail: loop_status sticky alert" "alert" "$(last_run_field "$root" loopscx loop_status)"
+  assert_eq "script-watchdog-fail: effective_status sticky alert" "alert" "$(last_run_field "$root" loopscx effective_status)"
+  assert_eq "script-watchdog-fail: headline from the contract" "backup failed" "$(last_run_field "$root" loopscx headline)"
+  assert_eq "script-watchdog-fail: heartbeat ok=0" "0" "$(db_exec "$root" "SELECT ok FROM heartbeats WHERE loop_name='loopscx'")"
+  local run_id; run_id="$(last_run_field "$root" loopscx run_id)"
+  assert_file_missing "script-watchdog-fail: no engine invoked" "$root/state/runs/$run_id/engine.log"
+  assert_eq "script-watchdog-fail: finding recorded" "backup-failed:production" \
+    "$(db_exec "$root" "SELECT finding_id FROM findings WHERE loop_name='loopscx'")"
+  rm -rf "$root"
+}
+
+test_script_contract_invalid_is_contract_violation() {
+  reset_fake_env
+  local root; root="$(new_hermetic_root)"
+  local dir; dir="$(make_loop "$root" loopsci agent)"
+  script_precheck "$dir" 0 --run-id not-this-run --status-reason scripted --headline "wrong run" --report "r"
+  run_runner "$root" loopsci
+  assert_eq "script-invalid: runner_status" "contract-violation" "$(last_run_field "$root" loopsci runner_status)"
+  assert_eq "script-invalid: effective_status" "alert" "$(last_run_field "$root" loopsci effective_status)"
+  assert_file_missing "script-invalid: nothing promoted" "$root/reports/loopsci/latest.json"
+  local dir2; dir2="$(make_loop "$root" loopscj agent)"
+  make_precheck "$dir2" <<'EOF'
+#!/usr/bin/env bash
+echo "digest"
+printf 'not json at all' > "$OUT_DIR/contract.script.json"
+EOF
+  run_runner "$root" loopscj
+  assert_eq "script-unparseable: runner_status" "contract-violation" "$(last_run_field "$root" loopscj runner_status)"
+  rm -rf "$root"
+}
+
+test_script_contract_is_redacted() {
+  reset_fake_env
+  local root; root="$(new_hermetic_root)"
+  local dir; dir="$(make_loop "$root" loopscr agent)"
+  script_precheck "$dir" 0 --status-reason scripted --headline "leak check" \
+    --report "found ghp_abcdefghijklmnopqrstuvwxyz0123 in a file" \
+    --metrics-json '{"note": "password: hunter2", "n": 1}' \
+    --finding 'a:one|warn|title|token=abc123 trailing'
+  run_runner "$root" loopscr
+  assert_eq "script-redact: runner_status" "completed" "$(last_run_field "$root" loopscr runner_status)"
+  local run_id; run_id="$(last_run_field "$root" loopscr run_id)"
+  local contract; contract="$(cat "$root/state/runs/$run_id/contract.json")"
+  assert_not_contains "script-redact: github token gone" "$contract" "ghp_abcdefghijklmnopqrstuvwxyz0123"
+  assert_not_contains "script-redact: key=value gone from a finding" "$contract" "abc123"
+  assert_not_contains "script-redact: key: value gone from metrics" "$contract" "hunter2"
+  assert_eq "script-redact: metrics still parse and keep numbers" "1.0" \
+    "$(db_exec "$root" "SELECT num FROM metrics WHERE loop_name='loopscr' AND key='n'")"
+  rm -rf "$root"
+}
+
+test_no_script_contract_still_invokes_engine() {
+  reset_fake_env
+  local root; root="$(new_hermetic_root)"
+  local dir; dir="$(make_loop "$root" loopscn agent)"
+  make_precheck "$dir" <<'EOF'
+#!/usr/bin/env bash
+echo "digest only, no contract"
+EOF
+  run_runner "$root" loopscn
+  assert_eq "script-absent: runner_status" "completed" "$(last_run_field "$root" loopscn runner_status)"
+  local run_id; run_id="$(last_run_field "$root" loopscn run_id)"
+  assert_file_exists "script-absent: engine WAS invoked" "$root/state/runs/$run_id/engine.log"
+  assert_eq "script-absent: attempts recorded" "1" "$(last_run_field "$root" loopscn attempts)"
+  rm -rf "$root"
+}
+
+# ===========================================================================
 # engine-timeout leaves previous latest.* untouched (stale-green impossibility)
 # ===========================================================================
 
@@ -897,6 +1063,16 @@ test_precheck_failed
 echo "== bin/run-loop.sh: watchdog =="
 test_watchdog_silent_green
 test_watchdog_escalation_sticky
+
+echo "== bin/run-loop.sh: script-authored contract (B-35) =="
+test_script_contract_agent
+test_script_contract_empty_stdout_still_promotes
+test_script_contract_ignored_when_agent_precheck_fails
+test_script_contract_watchdog_exit0
+test_script_contract_watchdog_probe_failed_is_sticky
+test_script_contract_invalid_is_contract_violation
+test_script_contract_is_redacted
+test_no_script_contract_still_invokes_engine
 
 echo "== bin/run-loop.sh: engine-timeout / stale-green =="
 test_engine_timeout_stale_green

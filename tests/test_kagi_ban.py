@@ -35,6 +35,8 @@ BIN_FILES = (
     "loopconf.py",
     "requirements.py",
     "schedule.py",
+    "script_contract.py",
+    "redact.py",
 )
 
 
@@ -194,6 +196,97 @@ class KagiBanPrecheckTests(unittest.TestCase):
                 if line.startswith(("NEW ", "ONGOING "))
             )
             self.assertEqual(ids1, ids2)
+
+    def read_contract(self, out_dir):
+        with open(os.path.join(out_dir, "contract.script.json")) as f:
+            return json.load(f)
+
+    def digest_ids(self, stdout):
+        return sorted(
+            line.split()[1]
+            for line in stdout.splitlines()
+            if line.startswith(("NEW ", "ONGOING "))
+        )
+
+    def test_script_contract_carries_every_exposure_with_the_digest_ids(self):
+        """B-35: the precheck writes the contract itself; the engine is skipped."""
+        with tempfile.TemporaryDirectory() as root:
+            proc, out_dir = self.run_precheck(root, FIXTURE)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            contract = self.read_contract(out_dir)
+            self.assertEqual(contract["run_id"], "test-run")
+            self.assertEqual(
+                sorted(f["finding_id"] for f in contract["findings"]),
+                self.digest_ids(proc.stdout),
+            )
+            counts = dict(
+                pair.split("=")
+                for pair in re.search(r"^counts: (.*)$", proc.stdout, re.M).group(1).split()
+            )
+            metrics = json.loads(contract["metrics"])["av"]
+            for key in ("total", "high", "medium", "new", "resolved", "ongoing"):
+                self.assertEqual(metrics[key], int(counts[key]), key)
+            with open(FIXTURE) as f:
+                severities = {item["severity"] for item in json.load(f)["findings"]}
+            mapped = {f["severity"] for f in contract["findings"]}
+            if severities & {"high", "critical"}:
+                self.assertIn("alert", mapped)
+                self.assertEqual(contract["status"], "alert")
+            self.assertIn("first scan", contract["headline"])
+            self.assertTrue(all(f["detail"].startswith("NEW") for f in contract["findings"]))
+
+    def test_script_contract_reports_new_and_resolved_against_the_baseline(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(FIXTURE) as f:
+                full = json.load(f)
+            self.assertGreaterEqual(len(full["findings"]), 3)
+            before = dict(full, findings=full["findings"][:-1])
+            after = dict(full, findings=full["findings"][1:])
+            for name, doc in (("before.json", before), ("after.json", after)):
+                with open(os.path.join(root, name), "w") as f:
+                    json.dump(doc, f)
+            _, out_dir = self.run_precheck(root, os.path.join(root, "before.json"))
+            committed = os.path.join(root, "state", "loop-data", "kagi-ban")
+            os.makedirs(committed, exist_ok=True)
+            os.replace(
+                os.path.join(out_dir, "loop-data.commit", "scan-prev.json"),
+                os.path.join(committed, "scan-prev.json"),
+            )
+            os.remove(os.path.join(out_dir, "contract.script.json"))
+            proc, out_dir = self.run_precheck(root, os.path.join(root, "after.json"))
+            contract = self.read_contract(out_dir)
+            metrics = json.loads(contract["metrics"])["av"]
+            self.assertEqual((metrics["new"], metrics["resolved"]), (1, 1))
+            self.assertEqual(contract["status_reason"], "new_exposures")
+            self.assertIn("1 new, 1 resolved", contract["headline"])
+            self.assertIn("New since the previous scan:", contract["report_markdown"])
+            self.assertIn("Resolved since the previous scan:", contract["report_markdown"])
+            new_details = [f for f in contract["findings"] if f["detail"].startswith("NEW")]
+            self.assertEqual(len(new_details), 1)
+            resolved_id = re.search(r"^RESOLVED (\S+)", proc.stdout, re.M).group(1)
+            self.assertNotIn(resolved_id, [f["finding_id"] for f in contract["findings"]])
+
+    def test_clean_scan_is_ok_with_no_findings(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(FIXTURE) as f:
+                full = json.load(f)
+            clean = os.path.join(root, "clean.json")
+            with open(clean, "w") as f:
+                json.dump(dict(full, findings=[]), f)
+            _, out_dir = self.run_precheck(root, clean)
+            contract = self.read_contract(out_dir)
+            self.assertEqual(contract["status"], "ok")
+            self.assertEqual(contract["status_reason"], "clean")
+            self.assertEqual(contract["findings"], [])
+
+    def test_failed_scan_writes_no_contract(self):
+        with tempfile.TemporaryDirectory() as root:
+            scan = os.path.join(root, "garbage-scan.json")
+            with open(scan, "w") as f:
+                f.write("{not json")
+            proc, out_dir = self.run_precheck(root, scan)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(out_dir, "contract.script.json")))
 
     def test_unparseable_current_scan_fails_without_committing_baseline(self):
         with tempfile.TemporaryDirectory() as root:

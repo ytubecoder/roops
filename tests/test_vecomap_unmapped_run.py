@@ -112,5 +112,88 @@ class OsmBackoffTest(unittest.TestCase):
                 self.assertEqual(cmd.call_count, 2)
 
 
+class ScriptContractTest(unittest.TestCase):
+    """run.py writes the whole report itself (INTERFACES §4.1 step 4a)."""
+
+    SUMMARY = {
+        "traced": 5,
+        "pushed_branch": "tracer/20261219-2340",
+        "pushed": True,
+        "dry_run": False,
+        "confident": ["b54mayn5", "ye5u2bsv"],
+        "low": ["5dpwyuea"],
+        "failed": ["3dncv4t3"],
+        "superseded": ["oldkey01"],
+        "aging": ["2juf42jp", "2m5c2exk"],
+        "per_key": [
+            {"key": "b54mayn5", "status": "ok", "confidence": "high", "message": "ok"},
+            {"key": "ye5u2bsv", "status": "ok", "confidence": "medium", "message": "ok"},
+            {"key": "5dpwyuea", "status": "ok", "confidence": "low", "message": "ok"},
+            {"key": "3dncv4t3", "status": "too_few_anchors", "confidence": None,
+             "message": "0 anchors (need 4)"},
+        ],
+    }
+
+    def test_every_condition_becomes_its_finding(self):
+        contract = run_mod.build_contract(self.SUMMARY)
+        by_id = {f["finding_id"]: f for f in contract["findings"]}
+        self.assertEqual(
+            sorted(by_id),
+            ["candidate-superseded:oldkey01", "provisional-aging:2juf42jp",
+             "provisional-aging:2m5c2exk", "tracer-failed:3dncv4t3", "tracer-low:5dpwyuea",
+             "unmapped:b54mayn5", "unmapped:ye5u2bsv"],
+        )
+        self.assertEqual(by_id["unmapped:b54mayn5"]["severity"], "info")
+        self.assertIn("pushed on tracer/20261219-2340, confidence high",
+                      by_id["unmapped:b54mayn5"]["detail"])
+        self.assertEqual(by_id["tracer-failed:3dncv4t3"]["severity"], "warn")
+        self.assertIn("0 anchors (need 4)", by_id["tracer-failed:3dncv4t3"]["detail"])
+        self.assertIn("https://tinyurl.com/5dpwyuea", by_id["tracer-low:5dpwyuea"]["detail"])
+        self.assertEqual(by_id["provisional-aging:2juf42jp"]["severity"], "warn")
+        self.assertEqual(by_id["candidate-superseded:oldkey01"]["severity"], "info")
+
+    def test_status_reason_headline_metrics_and_five_line_report(self):
+        contract = run_mod.build_contract(self.SUMMARY)
+        self.assertEqual(contract["status"], "warn")
+        self.assertEqual(contract["status_reason"], "tracer/20261219-2340")
+        self.assertEqual(
+            contract["headline"],
+            "pushed tracer/20261219-2340 with 2 estimates; 1 tracer failure; "
+            "1 low-confidence; 1 superseded; 2 aging provisionals",
+        )
+        self.assertEqual(
+            contract["metrics"],
+            {"traced": 5, "confident": 2, "pushed": 1, "low": 1, "failed": 1, "aging": 2,
+             "superseded": 1},
+        )
+        self.assertEqual(len(contract["report_markdown"].splitlines()), 5)
+
+    def test_quiet_run_is_ok_with_no_findings(self):
+        quiet = {"traced": 0, "pushed_branch": None, "pushed": False, "confident": [],
+                 "low": [], "failed": [], "superseded": [], "aging": [], "per_key": []}
+        contract = run_mod.build_contract(quiet)
+        self.assertEqual(contract["status"], "ok")
+        self.assertEqual(contract["status_reason"], "no_branch")
+        self.assertEqual(contract["headline"], "nothing new to trace")
+        self.assertEqual(contract["findings"], [])
+
+    def test_info_only_run_is_ok_and_dry_run_says_so(self):
+        summary = dict(self.SUMMARY, failed=[], aging=[], dry_run=True, pushed=False)
+        contract = run_mod.build_contract(summary)
+        self.assertEqual(contract["status"], "ok")
+        detail = {f["finding_id"]: f["detail"] for f in contract["findings"]}
+        self.assertIn("not pushed (dry-run)", detail["unmapped:b54mayn5"])
+
+    def test_run_writes_the_contract_file_the_runner_promotes(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.dict(os.environ, {"OUT_DIR": tmp.name, "RUN_ID": "run-123"}):
+            path = run_mod.sc.write(**run_mod.build_contract(self.SUMMARY))
+        contract = json.loads(Path(path).read_text())
+        self.assertEqual(contract["run_id"], "run-123")
+        self.assertEqual(json.loads(contract["metrics"])["aging"], 2)
+        self.assertEqual(len(contract["findings"]), 7)
+
+
 if __name__ == "__main__":
     unittest.main()

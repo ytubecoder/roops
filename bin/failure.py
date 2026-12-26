@@ -18,7 +18,7 @@ import os
 import re
 import sqlite3
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from redact import redact
@@ -84,7 +84,7 @@ def _normalise(detail):
 
 def _parse_ts(ts):
     try:
-        return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
+        return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
         return None
 

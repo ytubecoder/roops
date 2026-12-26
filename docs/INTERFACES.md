@@ -140,7 +140,9 @@ CREATE TABLE IF NOT EXISTS runs (
   usage_raw     TEXT,                   -- raw engine usage JSON, verbatim
   attempts      INTEGER,                -- engine attempts incl. transient retries (§4.6); NULL if engine not invoked
   exit_code     INTEGER,
-  error_detail  TEXT
+  error_detail  TEXT,
+  failure_kind  TEXT                    -- B-36: retry | terminal for a failed run (§4.7); NULL otherwise. Added to old
+                                        -- databases by init (additive, schema_version stays 1)
 );
 CREATE INDEX IF NOT EXISTS idx_runs_loop_started ON runs(loop_name, started_at DESC);
 
@@ -329,7 +331,9 @@ Default `--from loops.d`; `--trigger manual`.
      `ok`, **amber** on the dashboard, write heartbeat `ok=1`, finish, exit 0. Non-empty stdout →
      injected into the prompt (§6.2). Non-zero exit → `runner_status=engine-failed` is wrong here;
      use `skipped-precheck` with `error_detail` **only** if exit code is 0; a non-zero precheck
-     exit is a real failure → `runner_status=precheck-failed`, loop_status `alert`.
+     exit is a real failure → `runner_status=precheck-failed`, loop_status `alert`, with the
+     reason and outlook of §4.7. stderr is kept as `state/runs/<id>/precheck.err` (last 64 KiB,
+     redacted) for every precheck that wrote any.
    - `type=watchdog`: **the precheck IS the job**. Always write a heartbeat row — `ok=1` on exit 0
      (this is the silent-green case; it must be distinguishable from a dead scheduler), `ok=0`
      otherwise. Exit 0 → finish with `runner_status=completed`, `loop_status=ok`, headline from the
@@ -475,6 +479,27 @@ The runner — never the model — filters findings whose current disposition is
   `timeout_s + 120s` grace as `died` (red, harness-problem marker), same family as stale
   detection.
 
+### 4.7 Failure reason and outlook (B-36, amendment 2026-12-26)
+
+Every failed run says **why** and **whether the loop will try again**. `bin/failure.py` is the
+one implementation.
+
+- **Reason.** A failed precheck's headline is `precheck failed: <reason>` and `error_detail` ends
+  with the same line. The reason is, in order: a line that says why (`fatal:`, `error:`,
+  `INPUT GAP…:`, `GraphQL:`, …) on stderr, then on stdout; the last stderr line; the line number a
+  `set -e` script stopped at (the runner sets an ERR trap through `BASH_ENV`, which unsets itself so
+  child scripts are unaffected); the last stdout line; `exit N with no error output`.
+- **`runs.failure_kind`.** `retry`: the next scheduled firing tries again. `terminal`: trying again
+  cannot help. A `precheck-failed` run is terminal when the precheck exits **78** ("a person has to
+  fix this"), or when the same failure (numbers and ids ignored) has repeated at least **5 times
+  over at least 7 days** with no other outcome in between. Exit **75**, a probe transport failure and
+  every engine-side status are always `retry`: many loops share those causes, and one outage must
+  not pause the fleet.
+- **A terminal failure pauses the loop** (`loopctl pause --by harness --reason "terminated: …"`),
+  for scheduled runs only; a supervised run records the outcome and changes nothing. Fix the cause,
+  then `loopctl resume <name>`. `auto_pause=false` in `loop.conf` opts a loop out: it is never
+  terminal and keeps failing loudly (infra-updates).
+
 ### 4.4 Redaction pass
 Applied to precheck output and to `engine.log` before they are written. Regex-replace with
 `«redacted:<kind>»`, case-insensitive:
@@ -523,6 +548,8 @@ Python, and sourcing arbitrary files is a code-execution footgun):
 | `timeout_s` | no | int 30–7200 | `900` | runner-owned, process-group |
 | `enabled` | no | `true` \| `false` | `true` | false ⇒ only `--trigger manual` runs |
 | `retention_days` | no | int 1–3650 | `30` | reports + run artifacts |
+| `paused_by` / `paused_at` / `paused_reason` | no | `user`\|`harness` / date / string | — | B-36: who paused the loop, when and why. Written by `loopctl pause`, removed by `resume`; meaningful only with `enabled=false` |
+| `auto_pause` | no | `true` \| `false` | `true` | B-36: false ⇒ a failure never pauses the loop (§4.7) |
 | `retry_transient` | no | int 0–3 | `1` | in-run retries for adapter exit 12 ONLY (§4.6) |
 | `precheck_cap_bytes` | no | int 4096–262144 | `65536` | precheck stdout cap (§4 step 4); Amendment 3 — 2026-10-12: a loop whose deterministic digest legitimately outgrows 64 KiB raises its own ceiling rather than losing its tail blocks to the truncation marker (ads-google ran 228 KB for a month; see ADG-INP-29). The page-render log cap stays 64 KiB. |
 | `perm_fs_write` | no | `none` \| `report_only` \| `workdir` | `report_only` | §5.2 |
@@ -817,6 +844,7 @@ loopctl status [<name>]                                              # leading "
                                                                       #   run/status/headline/next-run per loop
 loopctl install <name>                                               # generate plist → bootstrap → kickstart-verify (§8.1)
 loopctl uninstall <name>                                             # bootout + remove plist
+loopctl pause <name> [--reason TEXT] [--by user|harness]            # B-36: also records paused_by/paused_at/paused_reason; resume removes them
 loopctl pause <name> / resume <name>                                 # sets enabled= and bootout/bootstrap
 loopctl set-schedule <name> <spec>                                   # §5.1-validate; rewrite conf; re-render+reload plist iff installed; NEVER kickstart; best-effort dashboard regen
 loopctl set-owner <name> <owner>                                     # B-17: owner-grammar-validate BEFORE any write; rewrite conf key; best-effort dashboard regen; no launchd work (owner isn't in the plist), no loop_events row
@@ -1260,6 +1288,11 @@ be added to the render path.
   create a silent way to turn a loop off forever. A deliberate long-term off is
   `set-schedule manual`, which removes the unit files and lands in the staleness-exempt 休
   no-schedule state. Paused → keep nagging; manual → exempt. That split is the design.
+  **(Amended 2026-12-26, B-36, owner decision):** the pause now records who made it. A pause with
+  `paused_by=user` is a settled decision: grey, never `stale`, never `needs_attention`, skipped by
+  loop-sensei, and shown with its reason. A pause by the harness (§4.7), or `enabled=false` with no
+  `paused_by`, keeps nagging as above. The fleet line and `status --json` count `paused`; each loop
+  row in the JSON carries `paused {by, reason, at}`, `failure_kind` and `error_detail`.
 - **Running/overdue/died trichotomy (§4.6, Amendment 2 — 2026-07-30):** for a run row with
   `finished_at IS NULL`, age is measured against the loop's `timeout_s` (missing/unparseable
   conf falls back to the `900` default, same as elsewhere): age ≤ `timeout_s` renders `running`

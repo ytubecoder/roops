@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS runs (
   usage_raw     TEXT,
   attempts      INTEGER,
   exit_code     INTEGER,
-  error_detail  TEXT
+  error_detail  TEXT,
+  failure_kind  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_loop_started ON runs(loop_name, started_at DESC);
 
@@ -148,6 +149,13 @@ def connect(root: str) -> sqlite3.Connection:
 def init_db(conn: sqlite3.Connection) -> None:
     with conn:
         conn.executescript(DDL)
+        # B-36: additive column, NOT a migration (schema_version stays 1).
+        if "failure_kind" not in {r[1] for r in conn.execute("PRAGMA table_info(runs)")}:
+            try:
+                conn.execute("ALTER TABLE runs ADD COLUMN failure_kind TEXT")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e):  # another runner added it first
+                    raise
         conn.execute(
             "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -449,7 +457,7 @@ def cmd_finish_run(args) -> int:
                 UPDATE runs SET
                     finished_at=?, duration_ms=?, runner_status=?, loop_status=?,
                     effective_status=?, status_reason=?, headline=?, report_path=?,
-                    contract_path=?, exit_code=?, error_detail=?, attempts=?,
+                    contract_path=?, exit_code=?, error_detail=?, failure_kind=?, attempts=?,
                     tokens_input=?, tokens_output=?, tokens_total=?, cost_usd=?, usage_raw=?
                 WHERE run_id=?
                 """,
@@ -465,6 +473,7 @@ def cmd_finish_run(args) -> int:
                     args.contract_path,
                     args.exit_code,
                     args.error_detail,
+                    args.failure_kind,
                     args.attempts,
                     usage["tokens_input"],
                     usage["tokens_output"],
@@ -955,6 +964,9 @@ def build_parser():
     finish_p.add_argument("--contract-path", default=None, dest="contract_path")
     finish_p.add_argument("--exit-code", default=None, type=int, dest="exit_code")
     finish_p.add_argument("--error-detail", default=None, dest="error_detail")
+    finish_p.add_argument(
+        "--failure-kind", default=None, dest="failure_kind", choices=["retry", "terminal"]
+    )
     finish_p.add_argument("--usage-file", default=None, dest="usage_file")
     finish_p.add_argument("--finished-at", default=None, dest="finished_at")
 

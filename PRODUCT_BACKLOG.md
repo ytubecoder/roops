@@ -2,6 +2,10 @@
 
 ## WIP
 
+### B-36: Loops record why they failed, whether they will retry, and why they are paused; patch check moves to firstparty
+Priority: high | Status: in-progress
+Failed runs keep the precheck error, say retry or terminal; terminal and repeated failures pause the loop with a reason; user pauses are not re-raised. infra-updates runs on firstparty, ages each version, covers rustcombat.
+
 ## For Review
 
 ### B-04: Roops rebrand: landing site + UI concept (pancaking, ledger, tokonoma, engawa)

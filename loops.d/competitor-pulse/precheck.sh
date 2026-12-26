@@ -18,7 +18,7 @@ if [[ -n "$GH_TOKEN" ]]; then export GITHUB_TOKEN="$GH_TOKEN"; fi
 # collect.py as "redditgrow: no key" per competitor, never a crash.
 REPO="${MAGUYVA_REPO:-$HOME/projects/maguyva-marketing}"
 if [[ -f "$REPO/.env" ]]; then
-  RG_KEY="$(grep -E '^REDDITGROW_API_KEY=' "$REPO/.env" | head -n1 | cut -d= -f2- | tr -d '"'"'"'"' | tr -d '[:space:]')"
+  RG_KEY="$(grep -E '^REDDITGROW_API_KEY=' "$REPO/.env" | head -n1 | cut -d= -f2- | tr -d '"'"'"'"' | tr -d '[:space:]' || true)"
   if [[ -n "$RG_KEY" ]]; then export REDDITGROW_API_KEY="$RG_KEY"; fi
 fi
 exec python3 "$LOOPS_ROOT/loops.d/competitor-pulse/collect.py"

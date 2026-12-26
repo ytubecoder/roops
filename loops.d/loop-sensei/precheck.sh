@@ -78,6 +78,22 @@ def tail(path, max_lines=TAIL_LINES, max_bytes=TAIL_BYTES):
     return out
 
 
+def pause_of(loop_dir):
+    """(paused_by, reason) from loop.conf; (None, "") when the loop is enabled."""
+    vals = {}
+    try:
+        with open(os.path.join(loop_dir, "loop.conf")) as f:
+            for line in f:
+                m = re.match(r'(enabled|paused_by|paused_reason)="?(.*?)"?\s*$', line)
+                if m:
+                    vals[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    if vals.get("enabled") != "false":
+        return None, ""
+    return vals.get("paused_by") or "unknown", vals.get("paused_reason", "")
+
+
 loops = sorted(
     d for d in os.listdir(os.path.join(ROOT, "loops.d"))
     if os.path.isdir(os.path.join(ROOT, "loops.d", d)) and d != SELF
@@ -90,6 +106,8 @@ conn.execute("PRAGMA busy_timeout=5000")
 failing = []   # (loop, class, row)
 checked = 0
 for name in loops:
+    if pause_of(os.path.join(ROOT, "loops.d", name))[0] == "user":
+        continue  # the user paused it: settled, not a failure to diagnose (B-36)
     row = conn.execute(
         "SELECT * FROM runs WHERE loop_name=? ORDER BY started_at DESC LIMIT 1", (name,)
     ).fetchone()
@@ -125,12 +143,18 @@ for name, cls, row in failing[:MAX_DETAILED]:
           f"trigger: {row['trigger']}  attempts: {row['attempts']}")
     print(f"started: {row['started_at']}  finished: {row['finished_at'] or 'NEVER'}")
     print(f"exit_code: {row['exit_code']}  error_detail: {row['error_detail'] or '(none)'}")
+    kind = row["failure_kind"] if "failure_kind" in row.keys() else None
+    if kind:
+        print(f"failure_kind: {kind}  (retry = next firing tries again; terminal = a person has to fix it)")
+    by, why = pause_of(os.path.join(ROOT, "loops.d", name))
+    if by:
+        print(f"paused_by: {by}  reason: {why or '(none recorded)'}")
     hist = conn.execute(
         "SELECT runner_status FROM runs WHERE loop_name=? ORDER BY started_at DESC LIMIT 6",
         (name,),
     ).fetchall()
     print("recent runner_status (newest first): " + ", ".join(h[0] for h in hist))
-    for artifact in ("engine.status", "engine.log", "precheck.out"):
+    for artifact in ("engine.status", "engine.log", "precheck.err", "precheck.out"):
         content = tail(os.path.join(run_dir, artifact))
         if content is None:
             print(f"-- {artifact}: (absent)")

@@ -63,6 +63,17 @@ FIELDS = {
         "default": 900,
     },
     "enabled": {"required": False, "type": "bool", "default": True},
+    # B-36: why enabled=false. Written by `loopctl pause`, removed by `loopctl resume`.
+    "paused_by": {
+        "required": False,
+        "type": "enum",
+        "values": ["user", "harness"],
+        "default": None,
+    },
+    "paused_reason": {"required": False, "type": "str", "default": None},
+    "paused_at": {"required": False, "type": "str", "default": None},
+    # B-36: false = a terminal/repeated failure never pauses this loop.
+    "auto_pause": {"required": False, "type": "bool", "default": True},
     "retention_days": {
         "required": False,
         "type": "int",

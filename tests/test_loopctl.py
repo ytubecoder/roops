@@ -1280,9 +1280,13 @@ class TestPauseResume(LoopsRootTestCase):
         self.assertIn("# another comment mentioning enabled= inside text", after)
         self.assertIn("notes=keepme", after)
         # every other line is byte-identical
+        # (plus the pause's own paused_* lines, B-36)
         before_lines = [l for l in before.splitlines() if not l.startswith("enabled=")]
-        after_lines = [l for l in after.splitlines() if not l.startswith("enabled=")]
+        after_lines = [
+            l for l in after.splitlines() if not l.startswith(("enabled=", "paused_"))
+        ]
         self.assertEqual(before_lines, after_lines)
+        self.assertIn("paused_by=user", after)
 
     def test_resume_sets_enabled_true(self):
         name = "toggle-me2"
@@ -1736,7 +1740,7 @@ class TestListStatus(LoopsRootTestCase):
         self.assertEqual(set(data), {"fleet", "loops"})
         self.assertEqual(
             set(data["fleet"]),
-            {"loops", "ok", "warn", "alert", "needs_attention", "spend7d"},
+            {"loops", "ok", "warn", "alert", "paused", "needs_attention", "spend7d"},
         )
 
     def test_status_aggregate_line(self):

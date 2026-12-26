@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# probe: infra-updates-read
+# probe-timeout-s: 240
+# probe-writes: apt list refresh (apt-get update) on the Debian hosts; nothing is installed
+# probe-output: tar
+# probe-reads: ssh to pve1, firstparty, thirdparty, ntp, media, evilempire, rustcombat (apt lists, kernel, auto-update stamp); HAOS versions via pve1; brew, softwareupdate and Tailscale versions on llm
+#
+# The llm half of the infra-updates loop. llm holds the ssh keys to every host and is
+# itself a host to check; the loop's schedule, state and grading live on firstparty.
+# Upstream release dates are fetched there too. stdout is a tar of the raw inputs.
+set -uo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export LC_ALL=C
+
+if [ "${1:-}" = "--check" ]; then
+  for b in ssh python3 brew softwareupdate; do
+    command -v "$b" >/dev/null || { echo "missing: $b"; exit 1; }
+  done
+  [ -r "$HOME/.ssh/config" ] || { echo "missing: ~/.ssh/config"; exit 1; }
+  echo "ok infra-updates-read"; exit 0
+fi
+
+INPUTS="$(mktemp -d "${TMPDIR:-/tmp}/infra-updates-read.XXXXXX")"
+trap 'rm -rf "$INPUTS"' EXIT
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=12 -o ServerAliveInterval=10"
+
+# ---------------------------------------------------------------- remote probe
+# Same snippet on every Debian host. Prints machine lines:
+#   LISTAGE <days since newest Release file in /var/lib/apt/lists>
+#   KERNEL <running> <newest installed vmlinuz, empty on a CT>
+#   UPG <pkg>|<installed>|<candidate>|<repo URL of the candidate>
+read -r -d '' REMOTE <<'EOS'
+set -u
+if [ "$(id -u)" = 0 ]; then apt-get update -qq >/dev/null 2>&1 || true
+elif sudo -n true 2>/dev/null; then sudo -n apt-get update -qq >/dev/null 2>&1 || true
+fi
+newest=$(stat -c %Y /var/lib/apt/lists/*Release 2>/dev/null | sort -n | tail -1)
+if [ -n "${newest:-}" ]; then echo "LISTAGE $(( ( $(date +%s) - newest ) / 86400 ))"; else echo "LISTAGE unknown"; fi
+nk=$(ls /boot/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##' | sort -V | tail -1)
+echo "KERNEL $(uname -r) ${nk:-}"
+# Days since unattended-upgrades last finished; "none" where it is not installed. The stamp
+# is the outcome: a stuck apt timer still reads "active (running)" (rustcombat, 2026-12).
+if dpkg -s unattended-upgrades >/dev/null 2>&1; then
+  us=$(stat -c %Y /var/lib/apt/periodic/unattended-upgrades-stamp 2>/dev/null)
+  if [ -n "${us:-}" ]; then echo "AUTOUPD $(( ( $(date +%s) - us ) / 86400 ))"; else echo "AUTOUPD never"; fi
+else echo "AUTOUPD none"; fi
+apt list --upgradable 2>/dev/null | tail -n +2 | while IFS= read -r line; do
+  n=${line%%/*}
+  cand=$(printf '%s' "$line" | awk '{print $2}')
+  inst=$(printf '%s' "$line" | sed -n 's/.*upgradable from: \(.*\)\]/\1/p')
+  src=$(apt-cache policy "$n" 2>/dev/null | awk -v v="$cand" '$1==v {getline; print $2; exit}')
+  echo "UPG $n|$inst|$cand|${src:-?}"
+done
+EOS
+
+probe_host() { # probe_host <label> <ssh target...>
+  local label="$1"; shift
+  if $SSH "$@" "bash -s" <<<"$REMOTE" >"$INPUTS/$label.txt" 2>"$INPUTS/$label.err"; then :; else
+    echo "UNREACHABLE $(tr '\n' ' ' <"$INPUTS/$label.err" | cut -c1-160)" >>"$INPUTS/$label.txt"
+  fi
+}
+
+probe_host pve1 pve1 &
+probe_host firstparty firstparty &
+probe_host thirdparty thirdparty &
+probe_host ntp root@ntp.home.arpa &
+probe_host media media &
+probe_host evilempire -J pve1 admin@10.99.99.10 &
+probe_host rustcombat rustcombat-admin &
+
+# pve1 extras: HAOS versions through the guest agent (plain text; --raw-json
+# intermittently returns nothing through the agent).
+{
+  for cmd in "ha os info" "ha core info" "ha supervisor info"; do
+    echo "### $cmd"
+    $SSH pve1 "qm guest exec 105 --timeout 40 -- docker exec hassio_cli $cmd 2>/dev/null" 2>/dev/null \
+      | python3 -c 'import sys,json
+try:
+    d=json.load(sys.stdin); print(d.get("out-data",""))
+except Exception as e:
+    print("PARSE-ERROR", e)'
+  done
+} >"$INPUTS/haos.txt" 2>&1 &
+
+# thirdparty: running image tags (compose stacks pin tags; rolling tags are a policy finding)
+$SSH thirdparty "docker ps --format '{{.Names}} {{.Image}}'" >"$INPUTS/thirdparty-images.txt" 2>/dev/null &
+
+# media: app versions over their unauthenticated local endpoints
+$SSH media "curl -s -m 5 http://127.0.0.1:32400/identity | grep -o 'version=\"[^\"]*\"' | head -1; curl -s -m 5 http://127.0.0.1:2283/api/server/version" >"$INPUTS/media-apps.txt" 2>/dev/null &
+
+# llm (local): brew, macOS, Tailscale.app
+brew outdated --json=v2 >"$INPUTS/brew.json" 2>/dev/null || echo '{}' >"$INPUTS/brew.json" &
+python3 - "$INPUTS/softwareupdate.txt" <<'EOF' 2>/dev/null &
+import subprocess, sys
+try:
+    r = subprocess.run(["softwareupdate", "-l"], capture_output=True, text=True, timeout=120)
+    open(sys.argv[1], "w").write(r.stdout + r.stderr)
+except Exception as e:
+    open(sys.argv[1], "w").write("softwareupdate failed: %s\n" % e)
+EOF
+{
+  echo "macos $(sw_vers -productVersion 2>/dev/null)"
+  echo "tailscale-cli $(tailscale version 2>/dev/null | head -1)"
+  echo "tailscale-app $(defaults read /Applications/Tailscale.app/Contents/Info.plist CFBundleShortVersionString 2>/dev/null)"
+} >"$INPUTS/llm.txt"
+wait
+
+COPYFILE_DISABLE=1 tar -C "$INPUTS" -cf - .

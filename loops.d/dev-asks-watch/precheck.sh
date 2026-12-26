@@ -49,7 +49,13 @@ export GH_TOKEN
 
 FRESH="$INPUTS/snapshot.json"
 : > "$INPUTS/raw.jsonl"
+: > "$INPUTS/gaps.txt"
 for repo in $REPOS; do
+  # One repo we can no longer read must not hide the asks in the others.
+  if ! err="$(gh repo view "$repo" --json name 2>&1 >/dev/null)"; then
+    printf '%s\t%s\n' "$repo" "$(printf '%s' "$err" | head -n 1 | cut -c1-200)" >> "$INPUTS/gaps.txt"
+    continue
+  fi
   for author in $AUTHORS; do
     gh issue list -R "$repo" --author "$author" --state all --limit 100 \
       --json number,title,state,url,createdAt,updatedAt,closedAt,comments \
@@ -59,10 +65,20 @@ for repo in $REPOS; do
       | python3 -c 'import json,sys; [print(json.dumps({**it, "repo": sys.argv[1], "kind": sys.argv[2]})) for it in json.load(sys.stdin)]' "$repo" pr >> "$INPUTS/raw.jsonl"
   done
 done
+if [ "$(wc -l < "$INPUTS/gaps.txt")" -eq "$(printf '%s\n' $REPOS | wc -l)" ]; then
+  echo "error: no repo could be read: $(head -n 1 "$INPUTS/gaps.txt" | tr '\t' ' ')" >&2
+  exit 1
+fi
 
-python3 - "$INPUTS/raw.jsonl" "$FRESH" "$CACHE/snapshot.json" "$OURS" "$STALE_DAYS" <<'PY'
+python3 - "$INPUTS/raw.jsonl" "$FRESH" "$CACHE/snapshot.json" "$OURS" "$STALE_DAYS" "$INPUTS/gaps.txt" "$CACHE/gaps.txt" <<'PY'
 import json, sys, datetime as dt
 raw, fresh_p, cache_p, ours, stale_days = sys.argv[1], sys.argv[2], sys.argv[3], set(sys.argv[4].split(",")), int(sys.argv[5])
+gaps = [l.split("\t", 1) for l in open(sys.argv[6]).read().splitlines()]
+try:
+    prev_gaps = {l.split("\t", 1)[0] for l in open(sys.argv[7]).read().splitlines()}
+except OSError:
+    prev_gaps = set()
+unread = {repo for repo, _ in gaps}
 now = dt.datetime.now(dt.timezone.utc)
 
 def parse(ts):
@@ -98,11 +114,15 @@ for line in open(raw):
         "days_quiet": days_quiet,
     }
 
-json.dump(snap, open(fresh_p, "w"), indent=1)
 try:
     cache = json.load(open(cache_p))
 except (FileNotFoundError, json.JSONDecodeError):
     cache = None
+# Keep what we last knew about a repo we could not read today.
+for key, c in (cache or {}).items():
+    if c["repo"] in unread:
+        snap[key] = c
+json.dump(snap, open(fresh_p, "w"), indent=1)
 
 out = []
 def item_line(s):
@@ -145,6 +165,10 @@ else:
                 flag = " · AWAITING US (their comment is the latest)" if s["awaiting_us"] else ""
                 out.append(item_line(s) + flag)
 
+if gaps and (out or unread != prev_gaps):  # said once, then only alongside other news
+    out.append("")
+    out.append("## INPUT GAP — repos not read; their asks below are the last known state")
+    out += [f"- {repo}: {why}" for repo, why in gaps]
 if out:
     n_open = sum(1 for s in snap.values() if s["state"] == "OPEN")
     n_wait = sum(1 for s in snap.values() if s["awaiting_us"])
@@ -155,3 +179,4 @@ PY
 
 # Overwrite the cache only after a successful fetch+diff.
 cp "$FRESH" "$CACHE/snapshot.json"
+cp "$INPUTS/gaps.txt" "$CACHE/gaps.txt"

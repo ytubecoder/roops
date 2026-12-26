@@ -541,3 +541,13 @@ enforced by the runner, not by the model choosing to stop mentioning it. `exampl
 gets the identical treatment, with the added wrinkle that a watchdog's `effective_status` stays
 `alert` even after its one finding is dismissed, because the *probe* is still failing (§4.3
 stickiness) — suppression hides the finding, never the fact that something is actually down.
+
+## Failing well (B-36)
+
+- Print why before you exit: `echo "error: <what> <why>" >&2; exit 1`. That line becomes the run's
+  headline. The runner keeps all of stderr in `state/runs/<id>/precheck.err`.
+- Exit **78** when only a person can fix it (a blocked manifest, a revoked credential). The loop is
+  paused with your message as the reason, and `loopctl resume <name>` restarts it.
+- Exit **75** for a temporary outside failure. It is never treated as terminal.
+- Any other non-zero exit retries on schedule; the same failure for a week pauses the loop.
+- A guard loop that must never switch itself off sets `auto_pause=false`.

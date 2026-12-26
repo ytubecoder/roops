@@ -48,7 +48,7 @@ if [ -n "$pending" ]; then
          echo "$rounds" > "$STATE_DIR/fix-$run_id"
          if [ "$rounds" -gt "$MAX_FIX_ROUNDS" ]; then
            echo "fatal: run $run_id failed validation/checks $MAX_FIX_ROUNDS times — needs a human"
-           tail -20 "$OUT_DIR/publish.log"; exit 1
+           tail -20 "$OUT_DIR/publish.log"; exit 78  # terminal: retrying cannot fix it
          fi
          mode=fix ;;
     124) mode=publish-timeout ;;
@@ -94,7 +94,7 @@ read -r nf ne nq nr <<<"$counts"
 
 if [ "$nr" -gt 0 ]; then
   echo "fatal: $nr ledger record(s) are replied/applied but no pending run exists — needs a human"
-  exit 1
+  exit 78
 fi
 [ $((nf + ne + nq)) -gt 0 ] || exit 0
 

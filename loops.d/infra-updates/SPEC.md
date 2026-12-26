@@ -1,5 +1,19 @@
 # infra-updates — intake spec
 
+**Amendment 2026-12-26 (B-36), overrides the text below where they differ:**
+- **Runs on firstparty.** It used to run under launchd on llm, which does not reload jobs after a
+  reboot, so it was silently dead from 2026-11-16 to 2026-12-19. llm still does the ssh, brew and
+  macOS checks, through `probe:infra-updates-read`; `os:darwin` is gone from `requires`.
+- **The hold is counted per version.** An item with no upstream date used to be aged from its
+  finding's first sighting, so a days-old kernel read "ready, 41 days". `digest.py` now keeps
+  `first-seen.json` (loop-data) per `<host>|<component>|<version>`, and one entry per brew formula.
+  Verdicts are final in the digest; the engine copies them. `updates.unknown_age` now counts the
+  items dated from first sight.
+- **rustcombat (VM 106) is covered**, over `ssh rustcombat-admin`.
+- **Stalled automatic updates are a finding** (`<host>:auto-updates:stalled`, `warn`): no finished
+  unattended-upgrades run for more than 3 days. rustcombat's timers looked active while doing nothing.
+- **`auto_pause=false`**: a patch check must keep failing loudly rather than switch itself off.
+
 Built 2026-11-11 from the sysadmin session that patched the estate two days
 running and found (a) Plex had to be a manual deb, (b) the operator wants new
 third-party releases to age before they are installed, (c) nobody wants to

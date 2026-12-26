@@ -331,6 +331,7 @@ CONF_ENABLED="$(conf_get enabled)"
 CONF_SCHEDULE="$(conf_get schedule)"
 CONF_RETENTION_DAYS="$(conf_get retention_days)"
 CONF_RETRY_TRANSIENT="$(conf_get retry_transient)"
+CONF_AUTO_PAUSE="$(conf_get auto_pause)"
 CONF_PRECHECK_CAP_BYTES="$(conf_get precheck_cap_bytes)"
 case "$CONF_PRECHECK_CAP_BYTES" in
   ''|*[!0-9]*) ;;   # loopconf.py already range-checked; a blank/odd value keeps the default
@@ -467,9 +468,33 @@ db_finish_run() {
   [ "$contract_path" != "-" ] && args+=(--contract-path "$contract_path")
   [ "$exit_code" != "-" ] && args+=(--exit-code "$exit_code")
   [ "$error_detail" != "-" ] && args+=(--error-detail "$error_detail")
+  [ -n "$FAILURE_KIND" ] && args+=(--failure-kind "$FAILURE_KIND")
   [ -f "$OUT_DIR/usage.json" ] && args+=(--usage-file "$OUT_DIR/usage.json")
   "$PY" "$ROOT/bin/db.py" finish-run "${args[@]}" >/dev/null
 }
+
+# §4.7: `retry` or `terminal` for a failed run, empty for any other status.
+# Best-effort — a classifier error records no kind, it never fails the run.
+classify_failure() {
+  # $1=runner_status $2=exit_code $3=error_detail
+  local args=(--root "$ROOT" --loop "$NAME" --run-id "$RUN_ID" --runner-status "$1" --detail "$3")
+  [ "$2" != "-" ] && args+=(--exit-code "$2")
+  [ "$CONF_AUTO_PAUSE" = "false" ] && args+=(--auto-pause false)
+  "$PY" "$ROOT/bin/failure.py" classify "${args[@]}" 2>/dev/null || true
+}
+
+# §4.7: a terminal failure pauses the loop, so it stops re-running a job that
+# cannot succeed. A supervised run only records the outcome.
+pause_if_terminal() {
+  # $1=headline
+  [ "$FAILURE_KIND" = "terminal" ] || return 0
+  [ "$TRIGGER" != "manual" ] && [ "$CONF_ENABLED" = "true" ] && [ "$FROM" = "loops.d" ] || return 0
+  "$PY" "$ROOT/bin/loopctl" --root "$ROOT" pause "$NAME" --by harness \
+    --reason "terminated: ${1#precheck failed: }" --actor run-loop >/dev/null 2>&1 \
+    || log_err "could not pause $NAME after a terminal failure"
+}
+
+FAILURE_KIND=""
 
 finalize_and_finish() {
   # $1=runner_status $2=loop_status $3=effective_status $4=attempts
@@ -479,7 +504,9 @@ finalize_and_finish() {
   if [ "$hb_ok" != "-" ]; then
     "$PY" "$ROOT/bin/db.py" heartbeat --root "$ROOT" --loop "$NAME" --run-id "$RUN_ID" --ok "$hb_ok" >/dev/null
   fi
+  FAILURE_KIND="$(classify_failure "$1" "$9" "${10}")"
   db_finish_run "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}"
+  pause_if_terminal "$6"
   "$PY" "$ROOT/bin/db.py" record-metrics --root "$ROOT" --run-id "$RUN_ID" --loop "$NAME" \
     --contract-file "${CONTRACT_FILE_FOR_METRICS:-/dev/null}" >/dev/null 2>&1 || true
   regen_dashboard
@@ -657,10 +684,20 @@ PRECHECK_EXIT=0
 PRECHECK_TIMED_OUT=0
 PRECHECK_OUTPUT=""        # captured, capped, redacted stdout
 PRECHECK_OUTPUT_EMPTY=1
+PRECHECK_REASON=""        # §4.7: one line, only set when the precheck failed
+
+# §4.7: a `set -e` script that dies on a quiet command (a grep with no match)
+# prints nothing. This ERR trap makes it name the line. It fires only where
+# `set -e` would, and unsets itself so child scripts are not affected.
+PRECHECK_BASH_ENV="$OUT_DIR/.precheck.env.sh"
+cat > "$PRECHECK_BASH_ENV" <<'EOF'
+unset BASH_ENV
+trap 'printf "precheck stopped at line %s: %s\n" "$LINENO" "$(printf %s "$BASH_COMMAND" | head -n 1 | cut -c1-160)" >&2' ERR
+EOF
 
 _precheck_runner_fn() {
   cd "$LOOP_DIR"
-  LOOP_NAME="$NAME" RUN_ID="$RUN_ID" LOOPS_ROOT="$ROOT" WORKDIR="$CONF_WORKDIR" OUT_DIR="$OUT_DIR" \
+  BASH_ENV="$PRECHECK_BASH_ENV" LOOP_NAME="$NAME" RUN_ID="$RUN_ID" LOOPS_ROOT="$ROOT" WORKDIR="$CONF_WORKDIR" OUT_DIR="$OUT_DIR" \
     exec "$PRECHECK_SH" > "$OUT_DIR/.precheck.raw.out" 2> "$OUT_DIR/.precheck.raw.err"
 }
 
@@ -691,13 +728,29 @@ if [ -f "$PRECHECK_SH" ] && [ -x "$PRECHECK_SH" ]; then
   fi
   chmod 600 "$OUT_DIR/precheck.out" 2>/dev/null || true
   redact_file_inplace "$OUT_DIR/precheck.out"
-  rm -f "$OUT_DIR/.precheck.raw.out" "$OUT_DIR/.precheck.raw.err"
+  # §4.7: keep what the script said on stderr (last 64 KiB, redacted).
+  if [ -s "$OUT_DIR/.precheck.raw.err" ]; then
+    tail -c 65536 "$OUT_DIR/.precheck.raw.err" > "$OUT_DIR/precheck.err" 2>/dev/null || true
+    chmod 600 "$OUT_DIR/precheck.err" 2>/dev/null || true
+    redact_file_inplace "$OUT_DIR/precheck.err"
+  fi
+  rm -f "$OUT_DIR/.precheck.raw.out" "$OUT_DIR/.precheck.raw.err" "$PRECHECK_BASH_ENV"
 
   if [ "$has_nul" = "1" ]; then
     PRECHECK_EXIT=1
   fi
   if [ "$PRECHECK_TIMED_OUT" = "1" ] && [ "$PRECHECK_EXIT" = "0" ]; then
     PRECHECK_EXIT=1
+  fi
+  if [ "$PRECHECK_EXIT" != "0" ]; then
+    if [ "$has_nul" = "1" ]; then
+      PRECHECK_REASON="precheck output is binary (contains a NUL byte)"
+    else
+      PRECHECK_REASON="$("$PY" "$ROOT/bin/failure.py" reason --stderr-file "$OUT_DIR/precheck.err" \
+        --stdout-file "$OUT_DIR/precheck.out" --exit-code "$PRECHECK_EXIT" \
+        --timed-out "$PRECHECK_TIMED_OUT" --timeout-s "$local_precheck_timeout" 2>/dev/null || true)"
+    fi
+    [ -n "$PRECHECK_REASON" ] || PRECHECK_REASON="exit $PRECHECK_EXIT"
   fi
 
   PRECHECK_OUTPUT="$(cat "$OUT_DIR/precheck.out" 2>/dev/null || true)"
@@ -742,7 +795,7 @@ else
   # type=agent
   if [ "$PRECHECK_RAN" = "1" ]; then
     if [ "$PRECHECK_EXIT" != "0" ]; then
-      finalize_and_finish precheck-failed alert alert - precheck_failed "precheck exited non-zero" - - "$PRECHECK_EXIT" "precheck.sh failed (exit ${PRECHECK_EXIT}, timed_out=${PRECHECK_TIMED_OUT})"
+      finalize_and_finish precheck-failed alert alert - precheck_failed "precheck failed: ${PRECHECK_REASON}" - - "$PRECHECK_EXIT" "precheck.sh failed (exit ${PRECHECK_EXIT}, timed_out=${PRECHECK_TIMED_OUT}): ${PRECHECK_REASON}"
     fi
     if [ "$PRECHECK_OUTPUT_EMPTY" = "1" ] && [ "$SCRIPT_AUTHORED" != "1" ]; then
       finalize_and_finish skipped-precheck ok ok - skipped_precheck_empty "precheck produced no output" - - 0 - 1

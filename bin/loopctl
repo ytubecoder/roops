@@ -529,6 +529,7 @@ def _host_checks(root, run_user_dir=None):
 # ---------------------------------------------------------------------------
 
 _KEY_LINE_RE = re.compile(r"^([a-z][a-z0-9_]*)=")
+PAUSE_KEYS = ("paused_by", "paused_at", "paused_reason")
 
 
 def _rewrite_conf_key(path, key, new_value):
@@ -1314,10 +1315,13 @@ def _loop_health(dash, conf, last, now):
     than reimplementing their logic; only the branching glue is duplicated,
     because `_resolve_loop` itself also does unrelated page-assembly work
     (sqlite reads, tags, provenance) `loopctl` has no reason to repeat.
+    A loop the user paused is settled (B-36): grey, never needing attention.
     Returns `(light_color, needs_attention)` — `light_color` in
     `{"green","amber","red","grey"}`, matching `dashboard/generate.py`'s own
     vocabulary exactly, including that a `skipped-overlap`/`skipped-precheck`
     row is unconditionally amber even if the prior run was `ok`."""
+    if dash.pause_state(conf) == "user":
+        return "grey", False
     timeout_s = conf.get("timeout_s", 900)
     schedule_spec = conf.get("schedule", "manual")
     try:
@@ -1367,13 +1371,15 @@ def _fleet_aggregate(root, from_dir):
     names = _discover_loop_names(root, from_dir)
     summary_by_loop = {r["loop_name"]: r for r in _db_query(root, "loops-summary")}
 
-    ok = warn = alert = needs_attention = 0
+    ok = warn = alert = needs_attention = paused = 0
     for name in names:
+        conf_path = os.path.join(root, from_dir, name, "loop.conf")
+        conf, _errors = loopconf.parse(conf_path)
+        if dash.pause_state(conf):
+            paused += 1
         last = summary_by_loop.get(name)
         if last is None:
             continue  # never run — not yet actionable, doesn't count as needing attention
-        conf_path = os.path.join(root, from_dir, name, "loop.conf")
-        conf, _errors = loopconf.parse(conf_path)
         light_color, loop_needs_attention = _loop_health(dash, conf, last, now)
         if light_color == "green":
             ok += 1
@@ -1393,6 +1399,7 @@ def _fleet_aggregate(root, from_dir):
         "ok": ok,
         "warn": warn,
         "alert": alert,
+        "paused": paused,
         "needs_attention": needs_attention,
         "spend7d": spend7d,
     }
@@ -1401,7 +1408,7 @@ def _fleet_aggregate(root, from_dir):
 def _format_fleet_line(fleet):
     return (
         f"fleet: {fleet['loops']} loops · ok {fleet['ok']} · warn {fleet['warn']} · "
-        f"alert {fleet['alert']} · needs_attention {fleet['needs_attention']} · "
+        f"alert {fleet['alert']} · paused {fleet['paused']} · needs_attention {fleet['needs_attention']} · "
         f"spend7d ${fleet['spend7d']:.2f}"
     )
 
@@ -1428,6 +1435,8 @@ def cmd_status(args):
             )
             if next_dt:
                 next_text = dash.format_relative(next_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), now)
+        if dash.pause_state(conf):
+            next_text = dash.pause_text(conf)
 
         ev = _db_query(
             args.root, "loop-events", loop=name, events="created,imported", limit=1
@@ -1450,6 +1459,17 @@ def cmd_status(args):
                 "headline": display.get("headline") if display else None,
                 "started_at": display.get("started_at") if display else None,
                 "next_run": next_text,
+                "failure_kind": display.get("failure_kind") if display else None,
+                "error_detail": display.get("error_detail") if display else None,
+                "paused": (
+                    {
+                        "by": conf.get("paused_by"),
+                        "reason": conf.get("paused_reason"),
+                        "at": conf.get("paused_at"),
+                    }
+                    if dash.pause_state(conf)
+                    else None
+                ),
                 "tags": conf.get("tags") or [],
                 "provenance": provenance,
                 "in_flight": in_flight,
@@ -1638,8 +1658,30 @@ def cmd_uninstall(args):
     return 0
 
 
+def _remove_conf_keys(path, keys):
+    """Drops whole `key=...` lines, leaving comments and every other line alone."""
+    with open(path, "r") as f:
+        lines = f.readlines()
+    kept = []
+    for line in lines:
+        m = _KEY_LINE_RE.match(line)
+        if not (m and m.group(1) in keys):
+            kept.append(line)
+    if kept != lines:
+        with open(path, "w") as f:
+            f.writelines(kept)
+
+
+def _conf_quote(text):
+    """One-line quoted loop.conf value. The grammar has no escape for a backslash."""
+    flat = " ".join(str(text).split()).replace("\\", "/")
+    return '"' + flat.replace('"', '\\"') + '"'
+
+
 def _set_enabled(args, enabled_value):
     root, name = args.root, args.name
+    by = getattr(args, "by", None) or "user"
+    reason = getattr(args, "reason", None)
     conf_path = os.path.join(root, args.from_dir, name, "loop.conf")
     if not os.path.isfile(conf_path):
         print(f"loop not found: {name}", file=sys.stderr)
@@ -1656,6 +1698,13 @@ def _set_enabled(args, enabled_value):
             return 1
 
     _rewrite_conf_key(conf_path, "enabled", "true" if enabled_value else "false")
+    # B-36: the pause carries who and why (§8), so nobody has to ask again.
+    _remove_conf_keys(conf_path, PAUSE_KEYS)
+    if not enabled_value:
+        _rewrite_conf_key(conf_path, "paused_by", by)
+        _rewrite_conf_key(conf_path, "paused_at", datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+        if reason:
+            _rewrite_conf_key(conf_path, "paused_reason", _conf_quote(reason))
 
     if _install_backend() == "systemd":
         # Arm/disarm the timer, leaving the units on disk: pause is not
@@ -1669,11 +1718,14 @@ def _set_enabled(args, enabled_value):
         if os.path.isfile(plist_path):
             if enabled_value:
                 _launchctl(["bootstrap", f"gui/{uid}", plist_path])
-            else:
+            elif by != "harness":
+                # A runner pausing its own loop must not boot out the job it is
+                # running in; enabled=false already makes later firings no-ops.
                 _launchctl(["bootout", f"gui/{uid}/{label}"])
 
     verb = "resumed" if enabled_value else "paused"
-    _record_event(root, name, verb, args.actor)
+    detail = None if enabled_value else {"by": by, "reason": reason}
+    _record_event(root, name, verb, args.actor, detail=detail)
     print(f"{verb} {name}")
     return 0
 
@@ -2824,6 +2876,8 @@ def build_parser():
 
     pause_p = sub.add_parser("pause", parents=[common_sub])
     pause_p.add_argument("name")
+    pause_p.add_argument("--reason", default=None, help="why; shown in status and the garden")
+    pause_p.add_argument("--by", choices=["user", "harness"], default="user")
 
     resume_p = sub.add_parser("resume", parents=[common_sub])
     resume_p.add_argument("name")

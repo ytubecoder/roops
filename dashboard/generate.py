@@ -130,6 +130,38 @@ FAILURE_STATUSES = {
 }
 
 
+def pause_state(conf):
+    """B-36: None when enabled, else who paused the loop: "user", "harness", or
+    "unknown" (enabled=false with nothing recorded — still nags)."""
+    if str(conf.get("enabled", "true")).lower() != "false":
+        return None
+    return conf.get("paused_by") or "unknown"
+
+
+def pause_text(conf):
+    """`paused by you 2026-12-11: <reason>` / `stopped by the harness …`."""
+    state = pause_state(conf)
+    if state is None:
+        return ""
+    who = {"user": "paused by you", "harness": "stopped by the harness"}.get(state, "paused")
+    when = f" {conf['paused_at']}" if conf.get("paused_at") else ""
+    why = conf.get("paused_reason") or "no reason recorded"
+    return f"{who}{when}: {why}"
+
+
+def failure_outlook(run, conf, next_run_text):
+    """What happens after a failed run, in words. Empty for a run that did not fail."""
+    if run.get("runner_status") not in FAILURE_STATUSES:
+        return ""
+    if pause_state(conf):
+        return "will not retry: paused"
+    if run.get("failure_kind") == "terminal":
+        return "will not fix itself: needs a person"
+    if conf.get("schedule", "manual") == "manual":
+        return "will not retry: manual loop"
+    return f"will retry {next_run_text}"
+
+
 def status_color(effective_status):
     return _STATUS_COLOR.get(effective_status, "grey")
 
@@ -1949,6 +1981,8 @@ def _render_recent_runs(runs, now):
             parts = [p for p in (r.get("error_detail"),) if p]
             if r.get("exit_code") is not None:
                 parts.append(f"exit {r['exit_code']}")
+            if r.get("failure_kind"):
+                parts.append(r["failure_kind"])
             if parts:
                 detail = f'<span class="fail-detail">{e("; ".join(parts))}</span>'
         rows.append(
@@ -2094,7 +2128,7 @@ def _render_loop_summary(loop, now):
         sw = _switch.format(
             cls="off paused",
             aria="rounds paused",
-            title="rounds paused — resume from console or loopctl resume",
+            title=e(f"{loop['paused_text']} — resume from console or loopctl resume"),
             kanji="休",
             gloss=_en("paused"),
         )
@@ -2360,12 +2394,20 @@ def _resolve_loop(
     )
 
     needs_attention = (light_color in ("amber", "red")) or stale or died
+    # B-36: the user's own pause is settled — never nag about it. A pause by the
+    # harness, or one with no owner recorded, still does.
+    paused = pause_state(conf)
+    if paused == "user":
+        light_color, light_marker = "grey", None
+        needs_attention = stale = False
 
     # Tokonoma (床の間) — the row's output alcove: latest headline (or failure detail)
     # plus standing findings, each with a marubatsu mark. Derived only from sqlite +
     # latest.json fields the page already renders elsewhere; nothing model-authored is
     # computed here.
     toko_lines = []
+    if paused:
+        toko_lines.append(_toko_line("休", "", e(pause_text(conf))))
     open_findings_count = 0
     if latest_run is not None:
         if latest_run["runner_status"] in FAILURE_STATUSES:
@@ -2373,6 +2415,8 @@ def _resolve_loop(
             toko_lines.append(
                 _toko_line("×", "mk-fail", f'<span class="fail-detail">{e(why)}</span>')
             )
+            outlook = failure_outlook(latest_run, conf, next_run_text)
+            toko_lines.append(_toko_line("△", "mk-part", e(outlook)))
         elif latest_run.get("headline"):
             mark, mark_cls = _MARK_BY_STATUS.get(
                 latest_run.get("effective_status") or "", ("△", "mk-part")
@@ -2423,7 +2467,8 @@ def _resolve_loop(
         "running": running,
         "stale": stale,
         "installed": installed,
-        "enabled": str(conf.get("enabled", "true")).lower() != "false",
+        "enabled": paused is None,
+        "paused_text": pause_text(conf),
         "light_color": light_color,
         "light_marker": light_marker,
         "spend_7d": spend_7d,

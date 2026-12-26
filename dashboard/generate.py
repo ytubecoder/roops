@@ -1618,6 +1618,8 @@ def _en(word):
 def _stamp_html(color, marker=None, extra_badges=()):
     kanji = _STAMP_KANJI.get(color, "未")
     gloss = _STAMP_GLOSS.get(color, "no data")
+    if marker == "paused":  # B-36: settled by the user, not missing data
+        kanji, gloss = "休", "paused"
     out = (
         f'<span class="stamp-cell"><span class="stamp {color}" title="{e(color)}">'
         f"{kanji}</span>{_en(gloss)}"
@@ -2398,7 +2400,7 @@ def _resolve_loop(
     # harness, or one with no owner recorded, still does.
     paused = pause_state(conf)
     if paused == "user":
-        light_color, light_marker = "grey", None
+        light_color, light_marker = "grey", "paused"
         needs_attention = stale = False
 
     # Tokonoma (床の間) — the row's output alcove: latest headline (or failure detail)

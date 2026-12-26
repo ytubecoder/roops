@@ -127,6 +127,11 @@ class TestPauseWords(unittest.TestCase):
         self.assertEqual(generate.pause_state({"enabled": False}), "unknown")
         self.assertEqual(generate.pause_state({"enabled": False, "paused_by": "user"}), "user")
 
+    def test_paused_stamp_is_not_no_data(self):
+        html = generate._stamp_html("grey", "paused")
+        self.assertIn("paused", html)
+        self.assertNotIn("no data", html)
+
     def test_outlook(self):
         run = {"runner_status": "precheck-failed", "failure_kind": "retry"}
         daily = {"schedule": "daily:09:00"}

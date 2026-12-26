@@ -43,6 +43,11 @@ it, do not soften it, and do not invent an outcome a comment does not state.
 - **`CURRENT OPEN ASKS (context)`** — context for your report, not a list
   of findings. `AWAITING US` flags where the last word is theirs.
 
+- `## INPUT GAP` — a repo the precheck could not read (moved, renamed, or our
+  account lost access). Always emit one `warn` finding per repo listed, id
+  `<repo-short>:unreadable`, quoting the reason, and name the repo in the
+  headline. Its asks are the last known state, so say so and never call them stale.
+
 ## Finding identity
 
 A finding is **one change on one ask**. `finding_id` = `<repo-short>#<number>:<condition>`

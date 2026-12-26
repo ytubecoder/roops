@@ -2,10 +2,6 @@
 
 ## WIP
 
-### B-36: Loops record why they failed, whether they will retry, and why they are paused; patch check moves to firstparty
-Priority: high | Status: in-progress
-Failed runs keep the precheck error, say retry or terminal; terminal and repeated failures pause the loop with a reason; user pauses are not re-raised. infra-updates runs on firstparty, ages each version, covers rustcombat.
-
 ## For Review
 
 ### B-04: Roops rebrand: landing site + UI concept (pancaking, ledger, tokonoma, engawa)
@@ -93,6 +89,10 @@ Priority: medium | Status: for-review
 Priority: medium | Status: for-review
 Tags: harness
 Six loops (vecomap-unmapped, kagi-ban, tailnet-zones, gc-health-watch, drip-scheduler, dapodcast-mamori) plus hello-loop spend about 3.7M tokens per 30 days re-typing what their precheck already computed. Let a precheck write the full contract (findings included) so the runner skips the model; the model stays as fallback.
+
+### B-36: Loops record why they failed, whether they will retry, and why they are paused; patch check moves to firstparty
+Priority: high | Status: for-review
+Failed runs keep the precheck error, say retry or terminal; terminal and repeated failures pause the loop with a reason; user pauses are not re-raised. infra-updates runs on firstparty, ages each version, covers rustcombat.
 
 ## Backlog
 

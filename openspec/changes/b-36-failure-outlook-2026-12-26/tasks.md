@@ -9,6 +9,6 @@
 - [x] 2.3 Reasons on the nine ads pauses
 
 ## 3. Deploy
-- [ ] 3.1 firstparty on this commit; seed first-seen.json; install infra-updates; uninstall on llm
-- [ ] 3.2 Pause phoneapp-cost-sync with its reason
-- [ ] 3.3 Supervised runs of the repaired loops
+- [x] 3.1 firstparty on this commit; seed first-seen.json; install infra-updates; uninstall on llm
+- [x] 3.2 Pause phoneapp-cost-sync with its reason
+- [x] 3.3 Supervised runs of the repaired loops
